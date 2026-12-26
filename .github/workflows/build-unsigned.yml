@@ -11,82 +11,79 @@ concurrency:
 
 jobs:
   build:
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ macos-latest, macos-26, macos-15-intel ]
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-26-intel
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
-      - name: Select Xcode
+      - name: Show Xcode and SDKs
         run: |
-          set -e
-          XCODES=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V)
-          echo "$XCODES"
-          BEST=""
-          SDKK=""
-          for x in $XCODES; do
-            dev="$x/Contents/Developer"
-            ver=$(DEVELOPER_DIR="$dev" xcodebuild -showsdks 2>/dev/null | awk '/iphoneos[0-9]/{print $NF}' | sed 's/[^0-9.]//g' | sort -V | tail -1)
-            echo "$x -> iphoneos SDK > $ver"
-            if [ -n "$ver" ]; then SDKK="$ver"; fi
-            BASE=$(echo "$ver" | cut -d. -f1)
-            if [ -n "$BASE" ] && [ "$BASE" -ge 27 ] 2>/dev/null; then BEST="$dev"; fi
-          done
-          if [ -z "$BEST" ]; then
-            BEST="$(echo "$XCODES" | tail -1)/Contents/Developer"
-            SDKK=$(DEVELOPER_DIR="$BEST" xcodebuild -showsdks 2>/dev/null | awk '/iphoneos[0-9]/{print $NF}' | sed 's/[^0-9.]//g' | sort -V | tail -1)
-          fi
-          echo "SELECTED=$BEST sdk=$SDKK"
-          BASE=$(echo "$SDKK" | cut -d. -f1)
-          if [ -n "$BASE" ] && [ "$BASE" -lt 27 ] 2>/dev/null; then
-            echo "IPHONEOS_DEPLOYMENT_TARGET=18.0" >> $GITHUB_ENV
-          else
-            echo "IPHONEOS_DEPLOYMENT_TARGET=27.0" >> $GITHUB_ENV
-          fi
-          sudo xcode-select -s "$BEST"
           xcodebuild -version
-          xcodebuild -showsdks | grep -i iphoneos || true
+          xcodebuild -showsdks
 
-      - name: Build Terminus app (unsigned)
+      - name: Build unsigned Terminus.app
         run: |
           set -o pipefail
-          xcodebuild -project Terminus.xcodeproj -target Terminus -configuration Release -sdk iphoneos \
-            -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" CODE_SIGN_ENTITLEMENTS="" DEVELOPMENT_TEAM="" \
-            IPHONEOS_DEPLOYMENT_TARGET=$IPHONEOS_DEPLOYMENT_TARGET \
-            ARCHS=arm64e ONLY_ACTIVE_ARCH=NO 2>&1 | tee build-terminus.log | tail -40
+          xcodebuild \
+            -project Terminus.xcodeproj \
+            -target Terminus \
+            -configuration Release \
+            -sdk iphoneos \
+            IPHONEOS_DEPLOYMENT_TARGET=26.5 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CONFIGURATION_BUILD_DIR="$PWD/out" \
+            SYMROOT="$PWD/build" \
+            OBJROOT="$PWD/build/obj" \
+            build 2>&1 | tee build-term.log
 
-      - name: Build Demo app (unsigned)
+      - name: Build unsigned Demo.app
         run: |
           set -o pipefail
-          xcodebuild -project demo/Demo.xcodeproj -target Demo -configuration Release -sdk iphoneos \
-            -derivedDataPath build-demo CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" CODE_SIGN_ENTITLEMENTS="" DEVELOPMENT_TEAM="" \
-            IPHONEOS_DEPLOYMENT_TARGET=$IPHONEOS_DEPLOYMENT_TARGET \
-            ONLY_ACTIVE_ARCH=NO 2>&1 | tee build-demo.log | tail -40
+          xcodebuild \
+            -project demo/Demo.xcodeproj \
+            -target Demo \
+            -configuration Release \
+            -sdk iphoneos \
+            IPHONEOS_DEPLOYMENT_TARGET=26.5 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            ARCHS=arm64e \
+            ONLY_ACTIVE_ARCH=NO \
+            CONFIGURATION_BUILD_DIR="$PWD/out-demo" \
+            SYMROOT="$PWD/build-demo" \
+            OBJROOT="$PWD/build-demo/obj" \
+            build 2>&1 | tee build-demo.log
 
       - name: Package unsigned IPAs
         run: |
           set -e
-          mkdir -p out
-          for app in build/Build/Products/Release-iphoneos/Terminus.app build-demo/Build/Products/Release-iphoneos/Demo.app; do
-            if [ -d "$app" ]; then
-              name=$(basename "$app" .app)
-              rm -rf pkg && mkdir -p pkg/Payload
-              cp -R "$app" pkg/Payload/
-              (cd pkg && zip -qry "../out/${name}-unsigned.ipa" Payload)
-            fi
-          done
-          ls -la out
+          rm -rf pkg-term pkg-demo
+          mkdir -p pkg-term/Payload pkg-demo/Payload
+          cp -R out/Terminus.app pkg-term/Payload/Terminus.app
+          cp -R out-demo/Demo.app pkg-demo/Payload/Demo.app
+          (cd pkg-term && zip -qr ../Terminus-unsigned.ipa Payload)
+          (cd pkg-demo && zip -qr ../Demo-unsigned.ipa Payload)
+          ls -la *.ipa
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
         with:
-          name: terminus-unsigned-ipas-${{ matrix.runner }}
+          name: build-logs
           path: |
-            out/*.ipa
-            build-terminus.log
+            build-term.log
             build-demo.log
-          if-no-files-found: error
+
+      - name: Upload unsigned IPAs
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-ipas
+          path: |
+            Terminus-unsigned.ipa
+            Demo-unsigned.ipa
