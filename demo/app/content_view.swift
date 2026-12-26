@@ -63,6 +63,13 @@ struct ContentView: View {
 
     private func run() {
         guard isEnabled else { return }
+        // Kernel command mode: a clipboard command starting with "rc:" is
+        // handed to the runner; it executes right after krw_init and writes
+        // Documents/rc-out.txt instead of running the RemoteCall demo.
+        if let paste = UIPasteboard.general.string,
+           paste.hasPrefix("rc:") {
+            RemoteCallSetCommand(paste)
+        }
         phase = .kaslr
         // Long exploit phases: keep the display from sleeping mid-run.
         UIApplication.shared.isIdleTimerDisabled = true
