@@ -41,6 +41,135 @@ static void ReportRemoteCallStage(void (^report)(DemoPhase), NSInteger stage)
     }
 }
 
+#pragma mark - Kernel command mode
+
+static NSString *gRCDemoCommand = nil;
+
+void RemoteCallSetCommand(NSString *command)
+{
+    gRCDemoCommand = [command copy];
+}
+
+static NSArray<NSString *> *RCDemoTokens(NSString *line)
+{
+    NSMutableArray *tokens = [NSMutableArray array];
+    for (NSString *p in [line componentsSeparatedByCharactersInSet:
+            NSCharacterSet.whitespaceCharacterSet]) {
+        if (p.length) [tokens addObject:p];
+    }
+    return tokens;
+}
+
+static NSString *RCDemoHexDump(const uint8_t *bytes, size_t size,
+                               uint64_t base)
+{
+    NSMutableString *s = [NSMutableString string];
+    for (size_t off = 0; off < size; off += 16) {
+        [s appendFormat:@"%016llx  ", base + off];
+        for (size_t i = 0; i < 16; i++) {
+            if (off + i < size) [s appendFormat:@"%02x ", bytes[off + i]];
+            else [s appendString:@"   "];
+        }
+        [s appendString:@" |"];
+        for (size_t i = 0; i < 16 && off + i < size; i++) {
+            uint8_t c = bytes[off + i];
+            [s appendFormat:@"%c", (c >= 0x20 && c < 0x7f) ? c : '.'];
+        }
+        [s appendString:@"|\n"];
+    }
+    return s;
+}
+
+static NSData *RCDemoParseHex(NSString *hex)
+{
+    NSMutableData *d = [NSMutableData data];
+    const char *s = hex.UTF8String;
+    size_t n = strlen(s);
+    if (!n || n % 2) return nil;
+    for (size_t i = 0; i < n; i += 2) {
+        unsigned v = 0;
+        if (sscanf(s + i, "%2x", &v) != 1) return nil;
+        uint8_t b = (uint8_t)v;
+        [d appendBytes:&b length:1];
+    }
+    return d;
+}
+
+static NSString *RCDemoRunKernelCommands(NSString *text, KRWInfo info)
+{
+    NSMutableString *out = [NSMutableString string];
+    [out appendFormat:@"# Terminus Demo kernel commands\n"
+        @"# base=0x%llx slide=0x%llx caps=0x%llx\n",
+        info.kernelBase, info.kernelSlide, info.capabilities];
+    BOOL bulk = krw_kread_bulk_session_begin() == KRWStatusOK;
+    [out appendFormat:@"# bulk_session=%d\n", bulk ? 1 : 0];
+    for (NSString *raw in [text componentsSeparatedByString:@"\n"]) {
+        NSString *line = [raw stringByTrimmingCharactersInSet:
+            NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (!line.length || [line hasPrefix:@"#"]) continue;
+        NSArray<NSString *> *tok = RCDemoTokens(line);
+        NSString *op = tok.firstObject.lowercaseString;
+        if ([op isEqualToString:@"kread"] && tok.count >= 3) {
+            uint64_t addr = strtoull(tok[1].UTF8String, NULL, 0);
+            uint64_t size = strtoull(tok[2].UTF8String, NULL, 0);
+            if (size > 0x40000) size = 0x40000;
+            NSMutableData *buf = [NSMutableData dataWithLength:(NSUInteger)size];
+            int st = krw_kreadbuf(addr, buf.mutableBytes, (size_t)size);
+            [out appendFormat:@"kread 0x%llx 0x%llx status=%d\n",
+                addr, size, st];
+            if (st == KRWStatusOK)
+                [out appendString:RCDemoHexDump(buf.bytes, (size_t)size, addr)];
+        } else if ([op isEqualToString:@"kwrite"] && tok.count >= 3) {
+            uint64_t addr = strtoull(tok[1].UTF8String, NULL, 0);
+            NSData *d = RCDemoParseHex(tok[2]);
+            if (!d.length) {
+                [out appendString:@"kwrite bad-hex\n"];
+                continue;
+            }
+            int st = krw_kwritebuf(addr, d.bytes, d.length);
+            [out appendFormat:@"kwrite 0x%llx %lu status=%d\n",
+                addr, (unsigned long)d.length, st];
+        } else if ([op isEqualToString:@"kw64"] && tok.count >= 3) {
+            uint64_t addr = strtoull(tok[1].UTF8String, NULL, 0);
+            uint64_t val = strtoull(tok[2].UTF8String, NULL, 0);
+            int st = krw_kwrite64_exact(addr, val);
+            [out appendFormat:@"kw64 0x%llx 0x%llx status=%d\n",
+                addr, val, st];
+        } else if ([op isEqualToString:@"km64"] && tok.count >= 3) {
+            uint64_t addr = strtoull(tok[1].UTF8String, NULL, 0);
+            uint64_t val = strtoull(tok[2].UTF8String, NULL, 0);
+            int st = krw_kmax64(addr, val);
+            [out appendFormat:@"km64 0x%llx 0x%llx status=%d\n",
+                addr, val, st];
+        } else {
+            [out appendFormat:@"unknown: %@\n", line];
+        }
+    }
+    if (bulk) krw_kread_bulk_session_end();
+    return out;
+}
+
+static NSString *RCDemoCommandText(NSString **sourceOut)
+{
+    if (gRCDemoCommand.length) {
+        NSString *cmd = gRCDemoCommand;
+        gRCDemoCommand = nil;
+        if ([cmd hasPrefix:@"rc:"]) cmd = [cmd substringFromIndex:3];
+        if (sourceOut) *sourceOut = @"pasteboard";
+        return cmd;
+    }
+    NSString *path = [NSHomeDirectory()
+        stringByAppendingPathComponent:@"Documents/rc-cmd.txt"];
+    if (![NSFileManager.defaultManager fileExistsAtPath:path]) return nil;
+    NSString *text = [NSString stringWithContentsOfFile:path
+        encoding:NSUTF8StringEncoding error:NULL];
+    [[NSFileManager defaultManager] removeItemAtPath:path error:NULL];
+    if (!text.length) return nil;
+    if ([text hasPrefix:@"rc:"]) text = [text substringFromIndex:3];
+    if (sourceOut) *sourceOut = @"file";
+    return text;
+}
+
 static BOOL RunDuo(void (^report)(DemoPhase))
 {
     RCDuoWorkerIOPrepareLocalToken();
@@ -139,6 +268,21 @@ void RemoteCallRun(void (^phase)(DemoPhase))
         KRWInfo info = krw_info();
         DemoLog([NSString stringWithFormat:@"krw ready slide=%#llx base=%#llx",
             info.kernelSlide, info.kernelBase]);
+
+        NSString *commandSource = nil;
+        NSString *command = RCDemoCommandText(&commandSource);
+        if (command.length) {
+            NSString *result = RCDemoRunKernelCommands(command, info);
+            NSString *outPath = [NSHomeDirectory()
+                stringByAppendingPathComponent:@"Documents/rc-out.txt"];
+            [result writeToFile:outPath atomically:YES
+                       encoding:NSUTF8StringEncoding error:NULL];
+            DemoLog([NSString stringWithFormat:
+                @"RC CMD done source=%@ out=rc-out.txt bytes=%lu",
+                commandSource, (unsigned long)result.length]);
+            report(DemoPhaseDone);
+            return;
+        }
 
         BOOL x1RemoteCall = target == RCDemoTargetDuo24A94425 ||
             target == RCDemoTargetX1Phone24A446;
