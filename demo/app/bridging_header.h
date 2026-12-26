@@ -22,3 +22,6 @@ void RemoteCallRun(void (^phase)(DemoPhase phase));
 /// command mode; when set, the run executes the commands right after
 /// krw_init instead of the RemoteCall demo.
 void RemoteCallSetCommand(NSString *command);
+
+/// Appends one line to Documents/Demo.log (same file the kernel runner uses).
+void RemoteCallLog(NSString *line);
