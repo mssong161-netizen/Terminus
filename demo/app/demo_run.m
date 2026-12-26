@@ -50,6 +50,11 @@ void RemoteCallSetCommand(NSString *command)
     gRCDemoCommand = [command copy];
 }
 
+void RemoteCallLog(NSString *line)
+{
+    DemoLog(line);
+}
+
 static NSArray<NSString *> *RCDemoTokens(NSString *line)
 {
     NSMutableArray *tokens = [NSMutableArray array];
@@ -205,9 +210,12 @@ static NSString *RCDemoRunKernelCommands(NSString *text, KRWInfo info)
 static NSString *RCDemoCommandText(NSString **sourceOut)
 {
     if (gRCDemoCommand.length) {
-        NSString *cmd = gRCDemoCommand;
+        NSString *cmd = [gRCDemoCommand stringByTrimmingCharactersInSet:
+            NSCharacterSet.whitespaceAndNewlineCharacterSet];
         gRCDemoCommand = nil;
         if ([cmd hasPrefix:@"rc:"]) cmd = [cmd substringFromIndex:3];
+        cmd = [cmd stringByTrimmingCharactersInSet:
+            NSCharacterSet.whitespaceAndNewlineCharacterSet];
         if (sourceOut) *sourceOut = @"pasteboard";
         return cmd;
     }
@@ -325,15 +333,24 @@ void RemoteCallRun(void (^phase)(DemoPhase))
         NSString *commandSource = nil;
         NSString *command = RCDemoCommandText(&commandSource);
         if (command.length) {
-            NSString *result = RCDemoRunKernelCommands(command, info);
-            NSString *outPath = [NSHomeDirectory()
-                stringByAppendingPathComponent:@"Documents/rc-out.txt"];
-            [result writeToFile:outPath atomically:YES
-                       encoding:NSUTF8StringEncoding error:NULL];
-            DemoLog([NSString stringWithFormat:
-                @"RC CMD done source=%@ out=rc-out.txt bytes=%lu",
-                commandSource, (unsigned long)result.length]);
-            report(DemoPhaseDone);
+            NSString *trimmed = [command stringByTrimmingCharactersInSet:
+                NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if ([trimmed caseInsensitiveCompare:@"remotecall"] != NSOrderedSame) {
+                NSString *result = RCDemoRunKernelCommands(trimmed, info);
+                NSString *outPath = [NSHomeDirectory()
+                    stringByAppendingPathComponent:@"Documents/rc-out.txt"];
+                [result writeToFile:outPath atomically:YES
+                           encoding:NSUTF8StringEncoding error:NULL];
+                DemoLog([NSString stringWithFormat:
+                    @"RC CMD done source=%@ out=rc-out.txt bytes=%lu",
+                    commandSource, (unsigned long)result.length]);
+                report(DemoPhaseDone);
+                return;
+            }
+            DemoLog(@"RC CMD remotecall demo requested");
+        } else {
+            DemoLog(@"RC CMD missing: no clipboard command and no Documents/rc-cmd.txt -> skip RemoteCall (no overlay)");
+            report(DemoPhaseFailed);
             return;
         }
 
