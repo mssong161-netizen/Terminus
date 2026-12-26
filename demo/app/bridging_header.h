@@ -17,3 +17,8 @@ typedef NS_ENUM(NSInteger, DemoPhase) {
 /// overlay demo.  Executes on a background queue; the block is called on that
 /// queue and must hop to the main queue itself.
 void RemoteCallRun(void (^phase)(DemoPhase phase));
+
+/// Supplies a kernel command ("rc:" prefix) for the next RemoteCallRun's
+/// command mode; when set, the run executes the commands right after
+/// krw_init instead of the RemoteCall demo.
+void RemoteCallSetCommand(NSString *command);
