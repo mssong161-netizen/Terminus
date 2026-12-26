@@ -66,9 +66,13 @@ struct ContentView: View {
         // Kernel command mode: a clipboard command starting with "rc:" is
         // handed to the runner; it executes right after krw_init and writes
         // Documents/rc-out.txt instead of running the RemoteCall demo.
-        if let paste = UIPasteboard.general.string,
-           paste.hasPrefix("rc:") {
-            RemoteCallSetCommand(paste)
+        let paste = UIPasteboard.general.string
+        if let p = paste, !p.isEmpty {
+            let head = p.prefix(40).replacingOccurrences(of: "\n", with: "\\n")
+            RemoteCallLog("CLIPBOARD read chars=\(p.count) rcPrefix=\(p.hasPrefix("rc:")) head=\(head)")
+            RemoteCallSetCommand(p)
+        } else {
+            RemoteCallLog("CLIPBOARD empty or paste denied")
         }
         phase = .kaslr
         // Long exploit phases: keep the display from sleeping mid-run.
