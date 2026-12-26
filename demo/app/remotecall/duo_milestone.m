@@ -977,6 +977,75 @@ allproc:
     return NO;
 }
 
+static NSString *RCSafeName(const char *name) {
+    char clean[17];
+    size_t length = 0;
+    for (; length < 16 && name && name[length]; ++length) {
+        unsigned char c = (unsigned char)name[length];
+        clean[length] = (c >= 0x20 && c < 0x7f) ? (char)c : '.';
+    }
+    clean[length] = 0;
+    return [NSString stringWithUTF8String:clean] ?: @"?";
+}
+
+/* The allproc walk is the primary lookup, but it fails silently when the
+ * list head or the p_list link encoding differs from the profile.  The PID
+ * hash table is already proven on this build (it finds this process), so
+ * sweep every bucket and match p_comm there as the fallback. */
+static BOOL RCResolveProcByHashName(const char *wanted, uint64_t slide,
+                                    uint64_t *procOut, pid_t *pidOut,
+                                    NSError **error) {
+    const KRWDuoRemoteCallOffsets *o = &kKRWDuoRemoteCallOffsetsCurrent;
+    uint64_t descriptor = 0;
+    if (!RCRead64(o->pid_hash_descriptor + slide, &descriptor, error,
+                  @"PID hash descriptor (name scan)")) return NO;
+    unsigned shift = (unsigned)((descriptor >> 48) & 0x3f);
+    if (shift < 32 || shift > 63) {
+        RCLog(gRCProcFindLogger,
+              @"RC DUO PROC-FIND hash_scan descriptor=0x%016llx shift=%u rejected",
+              (unsigned long long)descriptor, shift);
+        return NO;
+    }
+    uint64_t mask = UINT64_MAX >> shift;
+    if (mask < 7 || mask > UINT32_MAX || (mask & (mask + 1)) != 0) return NO;
+    uint64_t table = descriptor | UINT64_C(0x00ff000000000000);
+    if (!RCIsKernelPointer(table)) return NO;
+    unsigned scanned = 0;
+    for (uint64_t bucket = 0; bucket <= mask; ++bucket) {
+        uint64_t rawLink = 0;
+        if (!RCRead64(table + bucket * sizeof(uint64_t), &rawLink, error,
+                      @"PID hash bucket (name scan)")) return NO;
+        for (unsigned chain = 0; chain < 24 && rawLink; ++chain) {
+            uint64_t link = RCPointerForAccess(rawLink);
+            if (!RCIsKernelPointer(link) || link < o->proc_pid_hash_link)
+                break;
+            uint64_t proc = link - o->proc_pid_hash_link;
+            uint32_t pid = UINT32_MAX;
+            char name[17] = {0};
+            if (!RCRead32(proc + o->proc_pid, &pid, error,
+                          @"proc.p_pid (name scan)") ||
+                !RCRead(proc + o->proc_name, name, sizeof(name) - 1, error,
+                        @"proc.p_comm (name scan)")) return NO;
+            ++scanned;
+            if (strncmp(name, wanted, sizeof(name) - 1) == 0) {
+                RCLog(gRCProcFindLogger,
+                      @"RC DUO PROC-FIND hash_scan_hit name=%s pid=%u scanned=%u bucket=%llu proc=0x%016llx",
+                      wanted, pid, scanned, (unsigned long long)bucket,
+                      (unsigned long long)proc);
+                *procOut = proc;
+                if (pidOut) *pidOut = (pid_t)pid;
+                return YES;
+            }
+            if (!RCRead64(link, &rawLink, error,
+                          @"PID hash next (name scan)")) return NO;
+        }
+    }
+    RCLog(gRCProcFindLogger,
+          @"RC DUO PROC-FIND hash_scan_miss name=%s scanned=%u", wanted,
+          scanned);
+    return NO;
+}
+
 static BOOL RCResolveProcByName(const char *wanted, uint64_t slide,
                                 uint64_t *procOut, pid_t *pidOut,
                                 NSError **error) {
@@ -985,7 +1054,12 @@ static BOOL RCResolveProcByName(const char *wanted, uint64_t slide,
     if (!wanted || !*wanted ||
         !RCRead64(o->allproc + slide, &raw, error,
                   @"allproc.lh_first")) return NO;
+    RCLog(gRCProcFindLogger,
+          @"RC DUO PROC-FIND name_walk_start name=%s allproc=0x%016llx raw=0x%016llx comm_off=0x%x next_off=0x%x",
+          wanted, (unsigned long long)(o->allproc + slide),
+          (unsigned long long)raw, o->proc_name, o->proc_list_next);
     uint64_t proc = RCPointerForAccess(raw);
+    unsigned walked = 0;
     for (unsigned index = 0; index < 4096 && RCIsKernelPointer(proc);
          ++index) {
         char name[17] = {0};
@@ -995,7 +1069,16 @@ static BOOL RCResolveProcByName(const char *wanted, uint64_t slide,
             !RCRead32(proc + o->proc_pid, &pid, error, @"proc.p_pid")) {
             return NO;
         }
+        ++walked;
+        if (index < 24) {
+            RCLog(gRCProcFindLogger,
+                  @"RC DUO PROC-FIND name_walk index=%u proc=0x%016llx pid=%u name=%@",
+                  index, (unsigned long long)proc, pid, RCSafeName(name));
+        }
         if (strncmp(name, wanted, sizeof(name) - 1) == 0) {
+            RCLog(gRCProcFindLogger,
+                  @"RC DUO PROC-FIND name_walk_hit index=%u pid=%u proc=0x%016llx",
+                  index, pid, (unsigned long long)proc);
             *procOut = proc;
             if (pidOut) *pidOut = (pid_t)pid;
             return YES;
@@ -1007,6 +1090,11 @@ static BOOL RCResolveProcByName(const char *wanted, uint64_t slide,
         if (next == proc) break;
         proc = next;
     }
+    RCLog(gRCProcFindLogger,
+          @"RC DUO PROC-FIND name_walk_miss name=%s walked=%u last=0x%016llx last_next=0x%016llx",
+          wanted, walked, (unsigned long long)proc, (unsigned long long)raw);
+    if (RCResolveProcByHashName(wanted, slide, procOut, pidOut, error))
+        return YES;
     if (error) *error = RCError(24, [NSString stringWithFormat:
         @"process %s was absent from allproc", wanted]);
     return NO;
@@ -9645,6 +9733,42 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay,
     readSessionOpen = YES;
     if (!RCResolveProcByPID(getpid(), info.kernelSlide, &selfProc,
                             &operationError)) goto cleanup;
+    {
+        /* Self name probe: shows whether proc_name really holds p_comm on
+         * this build, and where the BSD identity name sits in proc. */
+        char selfName[17] = {0};
+        NSError *selfNameError = nil;
+        BOOL selfRead = RCRead(selfProc + o->proc_name, selfName,
+                               sizeof(selfName) - 1, &selfNameError,
+                               @"self proc.p_comm");
+        RCDuoProcBSDInfo selfIdentity = {0};
+        int selfIdentityError = 0;
+        BOOL haveIdentity = RCReadProcessIdentity(getpid(), &selfIdentity,
+                                                  &selfIdentityError);
+        NSString *identityName = haveIdentity ?
+            RCProcessIdentityName(&selfIdentity) : @"?";
+        RCLog(logger,
+              @"RC DUO PROC-FIND self_name off=0x%x read=%d comm=%@ identity=%@ pid=%d self=0x%016llx",
+              o->proc_name, selfRead, RCSafeName(selfName), identityName,
+              getpid(), (unsigned long long)selfProc);
+        const char *wantedSelf = identityName.UTF8String;
+        size_t wantedLength = wantedSelf ? strlen(wantedSelf) : 0;
+        unsigned char window[0x600];
+        NSError *windowError = nil;
+        if (wantedLength > 0 && wantedLength <= 16 &&
+            RCRead(selfProc + 0x200, window, sizeof(window), &windowError,
+                   @"self proc name window")) {
+            for (size_t offset = 0; offset + wantedLength < sizeof(window);
+                 ++offset) {
+                if (memcmp(window + offset, wantedSelf, wantedLength) != 0)
+                    continue;
+                if (window[offset + wantedLength] != 0) continue;
+                RCLog(logger,
+                      @"RC DUO PROC-FIND self_name_candidate offset=0x%zx",
+                      0x200 + offset);
+            }
+        }
+    }
     if (springBoardPID > 1) {
         if (!RCResolveProcByPID(springBoardPID, info.kernelSlide,
                                 &targetProc, &operationError)) goto cleanup;
