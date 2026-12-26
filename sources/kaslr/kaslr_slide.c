@@ -23,6 +23,7 @@
 #include <fcntl.h>
 #include <mach-o/loader.h>
 #include <mach/mach.h>
+#include <mach/vm_statistics.h>
 #include <os/proc.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -484,7 +485,36 @@ static double kstack_park(int n)
  * into the pageout scan, since iOS already keeps little memory free.
  * squeeze_hold() runs every groom tick and keeps the hold at that edge. */
 #define SQ_CHUNK (16u << 20)
-#define SQ_APP_MARGIN (768ull << 20)
+/* os_proc_available_memory() is the per-process jetsam headroom, and on a
+ * large device that limit sits near the whole RAM, so it overstates what the
+ * device can actually hand out: the run that held 5.5 GB of 7.6 GB was killed
+ * while the API still claimed 1 GB free. So the hold is capped both by the API
+ * margin and by a fraction of physical RAM, and the system's own free-page
+ * count is logged next to it. */
+#define SQ_APP_MARGIN (1536ull << 20)
+#define SQ_RAM_PCT 55
+#define SQ_FREE_FLOOR_MB 128u
+static size_t sys_free_mb(void)
+{
+	mach_port_t host = mach_host_self();
+	vm_statistics64_data_t vm;
+	mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
+	size_t out = 0;
+	vm_size_t pg = 0;
+	if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &cnt) == KERN_SUCCESS &&
+	    host_page_size(host, &pg) == KERN_SUCCESS && pg)
+		out = (size_t)((((uint64_t)vm.free_count + vm.speculative_count) * pg) >> 20);
+	mach_port_deallocate(mach_task_self(), host);
+	return out;
+}
+static size_t total_ram_mb(void)
+{
+	uint64_t mem = 0;
+	size_t l = sizeof mem;
+	if (sysctlbyname("hw.memsize", &mem, &l, NULL, 0))
+		return 0;
+	return (size_t)(mem >> 20);
+}
 static void **sq;
 static volatile int sq_n;
 static int sq_cap;
@@ -542,9 +572,20 @@ static size_t squeeze(void)
 	 * so the loop is bounded by how much this function itself set out to
 	 * hold, not by asking the API again on every chunk. */
 	sq_target = avail > SQ_APP_MARGIN ? avail - SQ_APP_MARGIN : 0;
-	printf("[*] squeeze: start, avail %zu MB, hold target %zu MB (margin %llu MB)\n",
-	       avail >> 20, sq_target >> 20,
-	       (unsigned long long)(SQ_APP_MARGIN >> 20));
+	{
+		size_t ram = total_ram_mb();
+		size_t cap = ram ? ram * SQ_RAM_PCT / 100 : 0;
+		if (cap && sq_target > cap)
+			sq_target = cap;
+		printf("[*] squeeze: start, avail %zu MB, free %zu MB, RAM %zu MB, "
+		       "hold target %zu MB (margin %llu MB, cap %d%% of RAM)\n",
+		       avail >> 20, sys_free_mb(), ram, sq_target >> 20,
+		       (unsigned long long)(SQ_APP_MARGIN >> 20), SQ_RAM_PCT);
+	}
+	/* iOS keeps little memory free even when idle, so the floor only means
+	 * something if there was more free at the start than the floor. */
+	size_t free0 = sys_free_mb();
+	int floor_on = free0 >= SQ_FREE_FLOOR_MB * 2;
 	while ((size_t)sq_n * SQ_CHUNK < sq_target && sq_n < sq_cap) {
 		uint64_t *p = mmap(NULL, SQ_CHUNK, PROT_READ | PROT_WRITE,
 				   MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -556,9 +597,15 @@ static size_t squeeze(void)
 		sq_fill(p, x ^ (uint64_t)sq_n << 32);
 		sq[sq_n++] = p;
 		size_t now_avail = os_proc_available_memory();
+		size_t now_free = sys_free_mb();
 		if ((sq_n & 7) == 0)
-			printf("[*] squeeze: %d x 16 MB held, avail %zu MB\n",
-			       sq_n, now_avail >> 20);
+			printf("[*] squeeze: %d x 16 MB held, avail %zu MB, free %zu MB\n",
+			       sq_n, now_avail >> 20, now_free);
+		if (floor_on && now_free < SQ_FREE_FLOOR_MB) {
+			printf("[*] squeeze: system free %zu MB under floor at "
+			       "%d x 16 MB, stopping\n", now_free, sq_n);
+			break;
+		}
 		/* If the API does track us and says we are nearly out, stop. */
 		if (now_avail && now_avail < SQ_APP_MARGIN / 2) {
 			printf("[*] squeeze: API headroom low at %d x 16 MB, "
@@ -569,8 +616,9 @@ static size_t squeeze(void)
 	}
 	sustain_stop = 0;
 	sustain_live = !pthread_create(&sustain_tid, NULL, sustain_thread, NULL);
-	printf("[*] squeeze: %d x 16 MB held, avail %zu MB (margin %llu MB)\n",
-	       sq_n, os_proc_available_memory() >> 20,
+	printf("[*] squeeze: done, %d x 16 MB held, avail %zu MB, free %zu MB "
+	       "(margin %llu MB)\n",
+	       sq_n, os_proc_available_memory() >> 20, sys_free_mb(),
 	       (unsigned long long)(SQ_APP_MARGIN >> 20));
 	return (size_t)sq_n * (SQ_CHUNK >> 20);
 }
@@ -859,9 +907,9 @@ static int kslide_main(int argc, char **argv)
 	}
 	size_t held = squeeze();
 	printf("[*] groom: %.2fs: %d stacks parked for %.0f ms, %zu MB held, "
-	       "avail %zu MB\n",
+	       "avail %zu MB, free %zu MB\n",
 	       now() - t0, park_n, held_s * 1000, held,
-	       os_proc_available_memory() >> 20);
+	       os_proc_available_memory() >> 20, sys_free_mb());
 
 	double last = t0, elapsed = 0;
 	uint32_t best = 0, v1 = 0, v2 = 0;
@@ -908,12 +956,14 @@ static int kslide_main(int argc, char **argv)
 		fired = v1 >= MIN_VOTES && v1 >= 2 * v2;
 		if (fired || now() - last >= 2) {
 			printf("    %6.1fs  %llu %ss  %llu pages  %llu with a frame chain  "
-			       "best 0x%llx, %u votes to %u  (%d ticks, %d parks, avail %zu MB)\n",
+			       "best 0x%llx, %u votes to %u  (%d ticks, %d parks, %zu MB held, "
+			       "avail %zu MB, free %zu MB)\n",
 			       elapsed,
 			       (unsigned long long)runs, leak_unit, (unsigned long long)pages,
 			       (unsigned long long)cp, (unsigned long long)best * SLIDE_ALIGN,
 			       v1, v2, g_ticks, g_parks,
-			       os_proc_available_memory() >> 20);
+			       (size_t)sq_n * (SQ_CHUNK >> 20),
+			       os_proc_available_memory() >> 20, sys_free_mb());
 			last = now();
 		}
 	}
