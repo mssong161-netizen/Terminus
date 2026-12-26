@@ -5,7 +5,9 @@
 #import <signal.h>
 #import <fcntl.h>
 #import <unistd.h>
+#define _XOPEN_SOURCE 700
 #import <ucontext.h>
+#undef _XOPEN_SOURCE
 #if __has_include(<execinfo.h>)
 #import <execinfo.h>
 #define TERMINUS_HAVE_BACKTRACE 1
