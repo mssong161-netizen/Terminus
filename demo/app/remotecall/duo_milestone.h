@@ -5,6 +5,9 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+/// Resolves a live struct proc address by PID for the given KASLR slide.
+FOUNDATION_EXPORT uint64_t RCDuoProcForPID(pid_t pid, uint64_t slide);
+
 /// True only for exact, statically verified arm64e.x1 layouts.
 FOUNDATION_EXPORT BOOL krw_duo_remotecall_milestone_is_supported(void);
 
