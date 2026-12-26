@@ -2,6 +2,68 @@
 
 #import <UIKit/UIKit.h>
 #import <sys/sysctl.h>
+#import <signal.h>
+#import <fcntl.h>
+#import <unistd.h>
+#import <ucontext.h>
+#if __has_include(<execinfo.h>)
+#import <execinfo.h>
+#define TERMINUS_HAVE_BACKTRACE 1
+#endif
+
+static int TerminusCrashFD = -1;
+
+static NSString *TerminusProbePath(void)
+{
+    NSArray<NSURL *> *urls = [[NSFileManager defaultManager]
+        URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask];
+    return [urls.firstObject URLByAppendingPathComponent:@"krw-probe.txt"].path;
+}
+
+static void TerminusCrashHandler(int sig, siginfo_t *info, void *uctx)
+{
+    char line[512];
+    uint64_t pc = 0, lr = 0, sp = 0;
+    ucontext_t *uc = (ucontext_t *)uctx;
+#if defined(__arm64__) || defined(__aarch64__)
+    if (uc) {
+        pc = (uint64_t)uc->uc_mcontext->__ss.__pc;
+        lr = (uint64_t)uc->uc_mcontext->__ss.__lr;
+        sp = (uint64_t)uc->uc_mcontext->__ss.__sp;
+    }
+#endif
+    int n = snprintf(line, sizeof line,
+        "FATAL SIGNAL %d addr=%p pc=0x%llx lr=0x%llx sp=0x%llx\n",
+        sig, info ? info->si_addr : NULL,
+        (unsigned long long)pc, (unsigned long long)lr,
+        (unsigned long long)sp);
+    if (n > 0 && TerminusCrashFD >= 0) {
+        ssize_t w = write(TerminusCrashFD, line, (size_t)n);
+        (void)w;
+#ifdef TERMINUS_HAVE_BACKTRACE
+        void *frames[40];
+        int count = backtrace(frames, 40);
+        backtrace_symbols_fd(frames, count, TerminusCrashFD);
+#endif
+        fsync(TerminusCrashFD);
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void TerminusInstallCrashHandler(void)
+{
+    TerminusCrashFD = open(TerminusProbePath().UTF8String,
+                           O_WRONLY | O_CREAT | O_APPEND, 0600);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = TerminusCrashHandler;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    const int signals[] = {SIGSEGV, SIGBUS, SIGILL, SIGABRT, SIGFPE, SIGTRAP};
+    for (unsigned i = 0; i < sizeof(signals) / sizeof(signals[0]); i++)
+        sigaction(signals[i], &sa, NULL);
+}
 
 static NSString *SystemValue(const char *name)
 {
@@ -293,6 +355,7 @@ static NSString *SystemValue(const char *name)
 int main(int argc, char *argv[])
 {
     @autoreleasepool {
+        TerminusInstallCrashHandler();
         return UIApplicationMain(argc, argv, nil,
             NSStringFromClass(TerminusAppDelegate.class));
     }
