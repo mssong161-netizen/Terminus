@@ -977,6 +977,14 @@ allproc:
     return NO;
 }
 
+/* Public wrapper used by the Demo kernel command channel. */
+uint64_t RCDuoProcForPID(pid_t pid, uint64_t slide) {
+    uint64_t proc = 0;
+    NSError *error = nil;
+    if (!RCResolveProcByPID(pid, slide, &proc, &error)) return 0;
+    return proc;
+}
+
 static NSString *RCSafeName(const char *name) {
     char clean[17];
     size_t length = 0;
