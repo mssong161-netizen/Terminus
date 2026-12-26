@@ -488,6 +488,7 @@ static double kstack_park(int n)
 static void **sq;
 static volatile int sq_n;
 static int sq_cap;
+static size_t sq_target;    /* bytes to hold: the headroom we started with - margin */
 static volatile int sustain_stop;
 static pthread_t sustain_tid;
 static int sustain_live;
@@ -536,13 +537,35 @@ static size_t squeeze(void)
 	if (!(sq = calloc((size_t)sq_cap, sizeof *sq)))
 		return 0;
 	uint64_t x = 0x243F6A8885A308D3ull ^ (uint64_t)getpid();
-	while (sq_n < sq_cap && os_proc_available_memory() > SQ_APP_MARGIN + SQ_CHUNK) {
+	/* os_proc_available_memory() is what the process may still allocate; it
+	 * does not necessarily go down in step with our own anonymous mappings,
+	 * so the loop is bounded by how much this function itself set out to
+	 * hold, not by asking the API again on every chunk. */
+	sq_target = avail > SQ_APP_MARGIN ? avail - SQ_APP_MARGIN : 0;
+	printf("[*] squeeze: start, avail %zu MB, hold target %zu MB (margin %llu MB)\n",
+	       avail >> 20, sq_target >> 20,
+	       (unsigned long long)(SQ_APP_MARGIN >> 20));
+	while ((size_t)sq_n * SQ_CHUNK < sq_target && sq_n < sq_cap) {
 		uint64_t *p = mmap(NULL, SQ_CHUNK, PROT_READ | PROT_WRITE,
 				   MAP_PRIVATE | MAP_ANON, -1, 0);
-		if (p == MAP_FAILED)
+		if (p == MAP_FAILED) {
+			printf("[*] squeeze: mmap failed at %d x 16 MB, avail %zu MB\n",
+			       sq_n, os_proc_available_memory() >> 20);
 			break;
+		}
 		sq_fill(p, x ^ (uint64_t)sq_n << 32);
 		sq[sq_n++] = p;
+		size_t now_avail = os_proc_available_memory();
+		if ((sq_n & 7) == 0)
+			printf("[*] squeeze: %d x 16 MB held, avail %zu MB\n",
+			       sq_n, now_avail >> 20);
+		/* If the API does track us and says we are nearly out, stop. */
+		if (now_avail && now_avail < SQ_APP_MARGIN / 2) {
+			printf("[*] squeeze: API headroom low at %d x 16 MB, "
+			       "avail %zu MB, stopping\n", sq_n, now_avail >> 20);
+			break;
+		}
+		usleep(2000);    /* let the VM settle between chunks */
 	}
 	sustain_stop = 0;
 	sustain_live = !pthread_create(&sustain_tid, NULL, sustain_thread, NULL);
@@ -559,15 +582,17 @@ static void squeeze_hold(void)
 {
 	if (!sq)
 		return;
+	size_t held = (size_t)sq_n * SQ_CHUNK;
 	size_t avail = os_proc_available_memory();
-	if (avail < SQ_APP_MARGIN / 2 && sq_n > 0) {
+	if ((held > sq_target + SQ_CHUNK || (avail && avail < SQ_APP_MARGIN / 2)) &&
+	    sq_n > 0) {
 		pthread_mutex_lock(&sq_lock);
 		munmap(sq[--sq_n], SQ_CHUNK);
 		sq[sq_n] = NULL;
 		pthread_mutex_unlock(&sq_lock);
 		printf("[*] squeeze_hold: released, %d x 16 MB held, avail %zu MB\n",
 		       sq_n, os_proc_available_memory() >> 20);
-	} else if (avail > SQ_APP_MARGIN + SQ_CHUNK && sq_n < sq_cap) {
+	} else if (held + SQ_CHUNK <= sq_target && sq_n < sq_cap) {
 		uint64_t *p = mmap(NULL, SQ_CHUNK, PROT_READ | PROT_WRITE,
 				   MAP_PRIVATE | MAP_ANON, -1, 0);
 		if (p != MAP_FAILED) {
