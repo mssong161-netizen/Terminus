@@ -8,6 +8,19 @@ NS_ASSUME_NONNULL_BEGIN
 /// Resolves a live struct proc address by PID for the given KASLR slide.
 FOUNDATION_EXPORT uint64_t RCDuoProcForPID(pid_t pid, uint64_t slide);
 
+/// Read-only bounded scan of the kernel process list for comm names that
+/// contain `needle` (ASCII, case-insensitive). Returns the total number of
+/// matches; up to maxOut are written to `out`.
+typedef struct {
+    uint64_t proc;
+    int32_t pid;
+    char name[17];
+} RCDuoProcCandidate;
+
+FOUNDATION_EXPORT unsigned RCDuoProcScanByName(
+    const char *needle, uint64_t slide,
+    RCDuoProcCandidate * _Nullable out, unsigned maxOut);
+
 /// True only for exact, statically verified arm64e.x1 layouts.
 FOUNDATION_EXPORT BOOL krw_duo_remotecall_milestone_is_supported(void);
 

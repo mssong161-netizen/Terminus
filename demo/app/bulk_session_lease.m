@@ -90,7 +90,12 @@ BOOL RCBulkSessionBegin(NSString **error)
     }
 
     if (krw_kread_bulk_session_begin() != KRWStatusOK) {
-        return Fail(error, krw_last_error());
+        NSString *why = krw_last_error();
+        /* A failed begin must not leave a lease that would block the next
+         * run on this boot. Only end() keeps the marker on failure. */
+        [NSFileManager.defaultManager removeItemAtPath:MarkerPath()
+                                                  error:NULL];
+        return Fail(error, why);
     }
     gBulkSessionOpen = YES;
     return YES;

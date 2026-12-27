@@ -985,6 +985,117 @@ uint64_t RCDuoProcForPID(pid_t pid, uint64_t slide) {
     return proc;
 }
 
+/* Public bounded by-name scan used by the Demo kernel command channel.
+ * allproc is the primary walk; the PID hash table is swept only when the
+ * allproc head is unreadable. Read-only: never writes kernel memory. */
+static BOOL RCScanNameMatches(const char *name, const char *lowerNeedle) {
+    char lower[17];
+    for (unsigned j = 0; j < 16; j++) {
+        char c = name[j];
+        lower[j] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+    }
+    lower[16] = 0;
+    return strstr(lower, lowerNeedle) != NULL;
+}
+
+unsigned RCDuoProcScanByName(const char *needle, uint64_t slide,
+                             RCDuoProcCandidate *out, unsigned maxOut) {
+    if (!needle || !needle[0]) return 0;
+    (void)KRWDuoRemoteCallOffsetsForCurrentTarget();
+    const KRWDuoRemoteCallOffsets *o = &kKRWDuoRemoteCallOffsetsCurrent;
+    char lowerNeedle[32];
+    size_t nlen = strlen(needle);
+    if (nlen >= sizeof lowerNeedle) nlen = sizeof lowerNeedle - 1;
+    for (size_t i = 0; i < nlen; i++) {
+        char c = needle[i];
+        lowerNeedle[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+    }
+    lowerNeedle[nlen] = 0;
+
+    unsigned found = 0;
+    unsigned visited = 0;
+    NSError *readError = nil;
+    uint64_t raw = 0;
+    if (RCRead64(o->allproc + slide, &raw, &readError,
+                 @"allproc head (name scan)")) {
+        uint64_t proc = RCPointerForAccess(raw);
+        for (unsigned i = 0; i < 4096 && RCIsKernelPointer(proc); i++) {
+            uint32_t pid = UINT32_MAX;
+            char name[17] = {0};
+            uint64_t nextRaw = 0;
+            if (!RCRead32(proc + o->proc_pid, &pid, &readError,
+                          @"allproc pid (name scan)") ||
+                !RCRead(proc + o->proc_name, name, sizeof(name) - 1,
+                        &readError, @"allproc comm (name scan)") ||
+                !RCRead64(proc + o->proc_list_next, &nextRaw, &readError,
+                          @"allproc next (name scan)")) {
+                break;
+            }
+            visited++;
+            if (RCScanNameMatches(name, lowerNeedle)) {
+                if (out && found < maxOut) {
+                    out[found].proc = proc;
+                    out[found].pid = (int32_t)pid;
+                    memcpy(out[found].name, name, sizeof out[found].name);
+                    out[found].name[16] = 0;
+                }
+                found++;
+            }
+            if (!nextRaw) break;
+            uint64_t next = RCPointerForAccess(nextRaw);
+            if (next == proc || !RCIsKernelPointer(next)) break;
+            proc = next;
+        }
+    }
+    if (visited == 0) {
+        /* allproc walk unavailable: sweep the PID hash table. */
+        uint64_t descriptor = 0;
+        NSError *hashError = nil;
+        if (RCRead64(o->pid_hash_descriptor + slide, &descriptor, &hashError,
+                     @"PID hash descriptor (name scan)")) {
+            unsigned shift = (unsigned)((descriptor >> 48) & 0x3f);
+            uint64_t mask = (shift >= 32 && shift <= 63) ?
+                (UINT64_MAX >> shift) : 0;
+            uint64_t table = descriptor | UINT64_C(0x00ff000000000000);
+            if (mask >= 7 && mask <= UINT32_MAX &&
+                (mask & (mask + 1)) == 0 && RCIsKernelPointer(table)) {
+                for (uint64_t bucket = 0; bucket <= mask; ++bucket) {
+                    uint64_t rawLink = 0;
+                    if (!RCRead64(table + bucket * sizeof(uint64_t),
+                                  &rawLink, &hashError,
+                                  @"PID hash bucket (name scan)")) break;
+                    for (unsigned chain = 0; chain < 64 && rawLink; ++chain) {
+                        uint64_t link = RCPointerForAccess(rawLink);
+                        if (!RCIsKernelPointer(link) ||
+                            link < o->proc_pid_hash_link) break;
+                        uint64_t proc = link - o->proc_pid_hash_link;
+                        uint32_t pid = UINT32_MAX;
+                        char name[17] = {0};
+                        if (!RCRead32(proc + o->proc_pid, &pid, &hashError,
+                                      @"hash pid (name scan)") ||
+                            !RCRead(proc + o->proc_name, name,
+                                    sizeof(name) - 1, &hashError,
+                                    @"hash comm (name scan)")) break;
+                        if (RCScanNameMatches(name, lowerNeedle)) {
+                            if (out && found < maxOut) {
+                                out[found].proc = proc;
+                                out[found].pid = (int32_t)pid;
+                                memcpy(out[found].name, name,
+                                       sizeof out[found].name);
+                                out[found].name[16] = 0;
+                            }
+                            found++;
+                        }
+                        if (!RCRead64(link, &rawLink, &hashError,
+                                      @"hash next (name scan)")) break;
+                    }
+                }
+            }
+        }
+    }
+    return found;
+}
+
 static NSString *RCSafeName(const char *name) {
     char clean[17];
     size_t length = 0;
