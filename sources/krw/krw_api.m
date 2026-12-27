@@ -383,9 +383,7 @@ int krw_kread_bulk_session_begin(void) {
         [gContext recordAPIEvent:[NSString stringWithFormat:
             @"KRW_API bulk_session_begin PASS elapsed_ms=%llu",
             ElapsedMilliseconds(start)]];
-        // From here on the transport runs hot in the pipeline: silence the
-        // per-event formatting so the damaged heap is not asked for strings.
-        [gContext setSuppressLogging:YES];
+        // v17: keep logging enabled so the durable report survives a panic.
         return KRWStatusOK;
     } @finally {
         [lock unlock];

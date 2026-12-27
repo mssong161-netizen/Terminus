@@ -1146,7 +1146,9 @@ static void KSLideLogToContext(void *opaque, const char *message) {
         Timestamp(), line ?: @""];
     [_transcript addObject:entry];
     if (_logger) _logger(line ?: @"");
-    if (!_bulkReadBufferedLogging && !_bootstrapBufferedLogging) {
+    // v17: always durable, even inside the bulk session, so the last kernel
+    // operation before a panic is on disk.
+    if (!_bootstrapBufferedLogging) {
         DurableAppendLine(self.reportURL,
                           [entry stringByAppendingString:@"\n"]);
     }
