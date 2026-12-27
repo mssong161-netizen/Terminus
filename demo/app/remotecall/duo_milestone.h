@@ -17,6 +17,10 @@ FOUNDATION_EXPORT uint64_t RCDuoProcForPIDDetailed(
 FOUNDATION_EXPORT void RCDuoSetDiagHook(
     void (* _Nullable hook)(const char *message));
 
+/// v22: enable/disable the unvalidated allproc fallback in the PID lookup.
+/// The Demo channel disables it so only the hash-table path is used.
+FOUNDATION_EXPORT void RCDuoSetAllprocFallbackEnabled(BOOL enabled);
+
 /// Sweeps the kernel PID hash table and reports every live pid; returns the
 /// struct proc for `pid` or 0. Read-only. `bucketsOut` receives the table
 /// size, `procsOut` the number of processes seen.

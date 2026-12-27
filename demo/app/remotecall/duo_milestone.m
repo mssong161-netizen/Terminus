@@ -875,6 +875,15 @@ static void RCDiscoverThreadROTaskOffset(uint64_t tro, uint64_t task) {
           (unsigned long long)tro, (unsigned long long)task);
 }
 
+/* v22: the allproc fallback is unvalidated on the iPhone16,2/24A446 layout
+ * (the v6 allproc walk saw only one node), so callers that already have a
+ * hash-table path can turn it off.  Default YES preserves prior behaviour. */
+static BOOL gRCDuoAllprocFallbackEnabled = YES;
+
+void RCDuoSetAllprocFallbackEnabled(BOOL enabled) {
+    gRCDuoAllprocFallbackEnabled = enabled;
+}
+
 static BOOL RCResolveProcByPID(pid_t wanted, uint64_t slide,
                                uint64_t *procOut, NSError **error) {
     const KRWDuoRemoteCallOffsets *o = &kKRWDuoRemoteCallOffsetsCurrent;
@@ -963,8 +972,8 @@ static BOOL RCResolveProcByPID(pid_t wanted, uint64_t slide,
                    (unsigned long long)bucketAddr);
     }
 
-    /* Fallback: the allproc list symbol. */
-    {
+    /* Fallback: the allproc list symbol (only when enabled). */
+    if (gRCDuoAllprocFallbackEnabled) {
         uint64_t headAddr = o->allproc + slide;
         uint64_t raw = 0;
         RCDiagLine(@"allproc head_addr=0x%016llx", (unsigned long long)headAddr);
