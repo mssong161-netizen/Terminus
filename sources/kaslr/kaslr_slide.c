@@ -571,16 +571,20 @@ static size_t squeeze(void)
 	 * does not necessarily go down in step with our own anonymous mappings,
 	 * so the loop is bounded by how much this function itself set out to
 	 * hold, not by asking the API again on every chunk. */
-	sq_target = avail > SQ_APP_MARGIN ? avail - SQ_APP_MARGIN : 0;
 	{
 		size_t ram = total_ram_mb();
-		size_t cap = ram ? ram * SQ_RAM_PCT / 100 : 0;
-		if (cap && sq_target > cap)
-			sq_target = cap;
+		size_t avail_mb = avail >> 20;
+		size_t want_mb = ram ? (ram / 10) * 4 : 3072;   /* 40% of RAM */
+		size_t keep_mb = 1024;                          /* headroom kept free */
+		size_t cap_mb = avail_mb > keep_mb ? avail_mb - keep_mb : avail_mb / 4;
+		if (want_mb > cap_mb)
+			want_mb = cap_mb;
+		if (want_mb < 512)
+			want_mb = 512;
+		sq_target = want_mb << 20;
 		printf("[*] squeeze: start, avail %zu MB, free %zu MB, RAM %zu MB, "
-		       "hold target %zu MB (margin %llu MB, cap %d%% of RAM)\n",
-		       avail >> 20, sys_free_mb(), ram, sq_target >> 20,
-		       (unsigned long long)(SQ_APP_MARGIN >> 20), SQ_RAM_PCT);
+		       "hold target %zu MB (want %zu MB, cap %zu MB, keep %zu MB)\n",
+		       avail_mb, sys_free_mb(), ram, want_mb, want_mb, cap_mb, keep_mb);
 	}
 	/* iOS keeps little memory free even when idle, so the floor only means
 	 * something if there was more free at the start than the floor. */
@@ -620,6 +624,9 @@ static size_t squeeze(void)
 	       "(margin %llu MB)\n",
 	       sq_n, os_proc_available_memory() >> 20, sys_free_mb(),
 	       (unsigned long long)(SQ_APP_MARGIN >> 20));
+	if ((size_t)sq_n * SQ_CHUNK < sq_target)
+		printf("[!] squeeze: held %zu MB of target %zu MB\n",
+		       (size_t)sq_n * (SQ_CHUNK >> 20), sq_target >> 20);
 	return (size_t)sq_n * (SQ_CHUNK >> 20);
 }
 
