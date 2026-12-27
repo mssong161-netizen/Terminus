@@ -972,7 +972,7 @@ static NSString *RCDshRun(KRWInfo info)
             RCSbxRead(cred + 0x20, &q1, sizeof q1);
         [out appendFormat:
             @"[DSH] det[%u] listPid=%d livePid=%u comm=%s commOk=%d\n",
-            detailCount, cands[i].pid, livePid, commOk ? comm : @"?",
+            detailCount, cands[i].pid, livePid, commOk ? comm : "?",
             commOk];
         [out appendFormat:
             @"[DSH] det[%u] proc=0x%llx ro=0x%llx cred=0x%llx credOk=%d q18=0x%016llx q20=0x%016llx uid=%u ruid=%u svuid=%u\n",
@@ -1124,7 +1124,7 @@ static NSString *RCDshGoRun(KRWInfo info)
         return out;
     }
     [out appendFormat:@"[GO] comm=%s want=%s\n", comm,
-        wantName.length ? wantName.UTF8String : @"<none>"];
+        wantName.length ? wantName.UTF8String : "<none>"];
     if (wantName.length &&
         strncmp(comm, wantName.UTF8String, wantName.length) != 0) {
         [out appendFormat:@"FAIL: comm mismatch (%s) want=%s — no writes\n",
