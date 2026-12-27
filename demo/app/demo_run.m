@@ -415,25 +415,30 @@ static int RCSbxConsumeSavedTokens(NSMutableString *out)
     return count;
 }
 
-static NSString *RCFindContainer(NSString *identifier)
+// v18: iOS 27 denies file-read-data on
+// .com.apple.mobile_container_manager.metadata.plist even inside our own
+// container (EPERM), so identify containers by marker files instead.
+static NSString *RCFindContainerWithMarker(NSString *relativeMarker)
 {
     NSString *apps = @"/private/var/mobile/Containers/Data/Application";
     NSArray<NSString *> *dirs = [NSFileManager.defaultManager
         contentsOfDirectoryAtPath:apps error:NULL];
     for (NSString *name in dirs) {
         NSString *dir = [apps stringByAppendingPathComponent:name];
-        NSData *data = [NSData dataWithContentsOfFile:[dir
-            stringByAppendingPathComponent:
-                @".com.apple.mobile_container_manager.metadata.plist"]];
-        if (!data) continue;
-        id plist = [NSPropertyListSerialization propertyListWithData:data
-            options:0 format:NULL error:NULL];
-        if (![plist isKindOfClass:NSDictionary.class]) continue;
-        id ident = ((NSDictionary *)plist)[@"MCMMetadataIdentifier"];
-        if ([ident isKindOfClass:NSString.class] &&
-            [(NSString *)ident isEqualToString:identifier])
+        if ([NSFileManager.defaultManager fileExistsAtPath:
+                [dir stringByAppendingPathComponent:relativeMarker]])
             return dir;
     }
+    return nil;
+}
+
+static NSString *RCDshContainerDir(void)
+{
+    NSString *found = RCFindContainerWithMarker(@"tmp/dsh_pid.txt");
+    if (found.length) return found;
+    NSString *known = @"/private/var/mobile/Containers/Data/Application/"
+        @"041DACA2-4CE2-4E2E-B8AC-191278A3D6F1";
+    if ([NSFileManager.defaultManager fileExistsAtPath:known]) return known;
     return nil;
 }
 
@@ -483,25 +488,25 @@ static void RCSbxProbe(NSMutableString *out, NSString *tag)
         (unsigned long)dirs.count];
     if (!dirs.count) return;
 
-    NSMutableArray<NSString *> *idents = [NSMutableArray array];
+    // v18: metadata plist read is EPERM under sandbox; find WeChat by its
+    // Documents/<wxid>/MM.sqlite layout instead.
     NSString *wechat = nil;
     for (NSString *name in dirs) {
         NSString *dir = [apps stringByAppendingPathComponent:name];
-        NSData *data = [NSData dataWithContentsOfFile:[dir
-            stringByAppendingPathComponent:
-                @".com.apple.mobile_container_manager.metadata.plist"]];
-        if (!data) continue;
-        id plist = [NSPropertyListSerialization propertyListWithData:data
-            options:0 format:NULL error:NULL];
-        NSDictionary *dict = [plist isKindOfClass:NSDictionary.class] ?
-            plist : nil;
-        id ident = dict[@"MCMMetadataIdentifier"];
-        if (![ident isKindOfClass:NSString.class]) continue;
-        if (idents.count < 40) [idents addObject:ident];
-        if ([ident isEqualToString:@"com.tencent.xin"]) wechat = dir;
+        NSString *docs = [dir stringByAppendingPathComponent:@"Documents"];
+        NSArray<NSString *> *subs = [fm contentsOfDirectoryAtPath:docs
+                                                           error:NULL];
+        for (NSString *sub in subs) {
+            NSString *mm = [[docs stringByAppendingPathComponent:sub]
+                stringByAppendingPathComponent:@"MM.sqlite"];
+            if ([fm fileExistsAtPath:mm]) {
+                wechat = dir;
+                [out appendFormat:@"[SBX %@] wechat_wxid=%@\n", tag, sub];
+                break;
+            }
+        }
+        if (wechat) break;
     }
-    [out appendFormat:@"[SBX %@] ids=%@\n", tag,
-        [idents componentsJoinedByString:@","]];
     if (!wechat) {
         [out appendFormat:@"[SBX %@] com.tencent.xin not found\n", tag];
         return;
@@ -631,7 +636,7 @@ static NSString *RCSbxRun(KRWInfo info, BOOL dryRun)
     RCProgress(@"sbx probe done");
     RCSbxProbeAfter(out);
 
-    NSString *dshDir = RCFindContainer(@"com.wsw.dsh-ios");
+    NSString *dshDir = RCDshContainerDir();
     [out appendFormat:@"dsh_container=%@\n", dshDir ?: @"not found"];
     if (dshDir.length) {
         NSString *dst = [[dshDir stringByAppendingPathComponent:@"tmp"]
@@ -799,7 +804,7 @@ static NSString *RCDshRun(KRWInfo info)
     RCProgress(@"dsh start");
     RCSbxConsumeSavedTokens(out);
 
-    NSString *dshDir = RCFindContainer(@"com.wsw.dsh-ios");
+    NSString *dshDir = RCDshContainerDir();
     [out appendFormat:@"[DSH] container=%@\n", dshDir ?: @"not found"];
     if (!dshDir.length) {
         [out appendString:@"FAIL: DSH container not visible (sandbox not wide)\n"];
@@ -876,10 +881,10 @@ static NSString *RCDemoRunKernelCommands(NSString *text, KRWInfo info)
     int mte = 0;
     size_t mteSize = sizeof mte;
     sysctlbyname("hw.optional.arm.FEAT_MTE", &mte, &mteSize, NULL, 0);
-    [out appendFormat:@"# Terminus Demo v17 kernel commands\n"
+    [out appendFormat:@"# Terminus Demo v18 kernel commands\n"
         @"# base=0x%llx slide=0x%llx caps=0x%llx mte=%d\n",
         info.kernelBase, info.kernelSlide, info.capabilities, mte];
-    RCProgress(@"cmd begin build=v17 mte=%d", mte);
+    RCProgress(@"cmd begin build=v18 mte=%d", mte);
     gRCSbxReadFailures = 0;
     gRCSbxLastReadError = nil;
     NSString *admitError = nil;
