@@ -540,25 +540,11 @@ static void RCSbxProbeAfter(NSMutableString *out)
     }
 }
 
-// Official order: close the bulk read session before releasing the widened
-// own extension, then reopen it so later commands keep fast kernel reads.
-// The release writes to the extension record in kernel memory, which must not
-// go through the acknowledged host-statistics cache route.
-static int RCSbxReleaseOwn(int64_t handle, NSMutableString *out)
-{
-    NSString *endError = nil;
-    BOOL ended = RCBulkSessionEnd(&endError);
-    int released = sandbox_extension_release(handle);
-    NSString *beginError = nil;
-    BOOL reopened = RCBulkSessionBegin(&beginError);
-    if (!ended || !reopened)
-        [out appendFormat:
-            @"bulk_session end_before_release=%d reopen=%d err=%@\n",
-            ended, reopened,
-            ended ? (beginError ?: @"?") : (endError ?: @"?")];
-    return released;
-}
-
+// v16: never release the widened own extension or end the bulk session from
+// inside the sandbox command.  The official flow only ends the session and
+// releases the extension at the very end; keeping both alive lets the root
+// and dsh commands run on the fast acknowledged-read path, and the extension
+// is reclaimed by the kernel when the process exits.
 static NSString *RCSbxRun(KRWInfo info, BOOL dryRun)
 {
     NSMutableString *out = [NSMutableString string];
@@ -603,7 +589,6 @@ static NSString *RCSbxRun(KRWInfo info, BOOL dryRun)
     if (!cred) {
         [out appendString:@"FAIL: no ucred\n"];
         RCProgress(@"sbx fail cred");
-        RCSbxReleaseOwn(handle, out);
         return out;
     }
     if (backref && backref != proc)
@@ -615,7 +600,6 @@ static NSString *RCSbxRun(KRWInfo info, BOOL dryRun)
     if (!found) {
         [out appendString:@"FAIL: extension not found\n"];
         RCProgress(@"sbx fail locate");
-        RCSbxReleaseOwn(handle, out);
         return out;
     }
     uint64_t lenBefore = 0;
@@ -627,7 +611,6 @@ static NSString *RCSbxRun(KRWInfo info, BOOL dryRun)
     if (dryRun) {
         [out appendString:@"DRY: located only, nothing written\n"];
         RCProgress(@"sbx dry done");
-        RCSbxReleaseOwn(handle, out);
         return out;
     }
     if (lenBefore == 0) {
@@ -635,7 +618,6 @@ static NSString *RCSbxRun(KRWInfo info, BOOL dryRun)
     } else if (!RCClearLength(loc.first.extension, out, @"sbx_len")) {
         [out appendString:@"FAIL: length clear\n"];
         RCProgress(@"sbx fail clear");
-        RCSbxReleaseOwn(handle, out);
         return out;
     }
 
@@ -654,12 +636,6 @@ static NSString *RCSbxRun(KRWInfo info, BOOL dryRun)
         }
     }
     RCProgress(@"sbx issued=%lu", (unsigned long)tokens.count);
-
-    RCSbxProbe(out, @"wide");
-
-    int released = RCSbxReleaseOwn(handle, out);
-    [out appendFormat:@"released own handle result=%d\n", released];
-    RCProgress(@"sbx released=%d", released);
 
     NSMutableString *tokenText = [NSMutableString string];
     for (NSArray<NSString *> *pair in tokens) {
@@ -688,6 +664,8 @@ static NSString *RCSbxRun(KRWInfo info, BOOL dryRun)
         RCProgress(@"sbx dsh_tokens=%d", wrote);
     }
 
+    RCSbxProbe(out, @"wide");
+    RCProgress(@"sbx probe done");
     RCSbxProbeAfter(out);
     RCProgress(@"sbx done");
     return out;
@@ -1037,12 +1015,19 @@ static NSString *RCDemoRunKernelCommands(NSString *text, KRWInfo info)
             [out appendFormat:@"unknown: %@\n", line];
         }
     }
+    // v16: persist rc-out before ending the bulk session, so even if the
+    // teardown ever panics the result (root/dsh/tokens) is already on disk.
+    NSString *outPath = [NSHomeDirectory()
+        stringByAppendingPathComponent:@"Documents/rc-out.txt"];
+    BOOL savedOut = RCWriteFile(outPath, out);
+    RCProgress(@"cmd rc-out saved=%d", savedOut);
     if (sessionOpen) {
         NSString *endError = nil;
         BOOL closed = RCBulkSessionEnd(&endError);
         [out appendFormat:@"# bulk_session closed=%d err=%@\n", closed,
             closed ? @"-" : (endError ?: @"?")];
-        RCProgress(@"cmd bulk closed=%d", closed);
+        savedOut = RCWriteFile(outPath, out);
+        RCProgress(@"cmd bulk closed=%d rc-out=%d", closed, savedOut);
     }
     RCProgress(@"cmd done");
     return out;
