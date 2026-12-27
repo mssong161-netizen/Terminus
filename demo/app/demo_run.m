@@ -143,6 +143,14 @@ static void RCProgress(NSString *format, ...)
     close(fd);
 }
 
+// v19: process-resolution diagnostics land in rc-progress.txt so a failed
+// lookup survives even if the device panics later.
+static void RCDiagToProgress(const char *message)
+{
+    if (!message) return;
+    RCProgress(@"diag %s", message);
+}
+
 static BOOL RCWriteFile(NSString *path, NSString *text)
 {
     int fd = open(path.fileSystemRepresentation,
@@ -194,6 +202,22 @@ static uint64_t RCSbxPointer(uint64_t address)
     uint64_t raw = 0;
     if (!RCSbxRead(address, &raw, sizeof raw)) return 0;
     return RCDuoWorkerCanonicalizePointer(raw);
+}
+
+// v19: double-read a kernel pointer and require agreement, so a stale
+// bulk-read window cannot silently zero out proc_ro or the ucred pointer.
+static uint64_t RCSbxPointerStable(uint64_t address)
+{
+    uint64_t a = 0, b = 0, c = 0;
+    if (!RCSbxRead(address, &a, sizeof a)) return 0;
+    if (!RCSbxRead(address, &b, sizeof b)) return RCDuoWorkerCanonicalizePointer(a);
+    if (a == b) return RCDuoWorkerCanonicalizePointer(a);
+    if (!RCSbxRead(address, &c, sizeof c)) return RCDuoWorkerCanonicalizePointer(b);
+    if (c == a) return RCDuoWorkerCanonicalizePointer(a);
+    if (c == b) return RCDuoWorkerCanonicalizePointer(b);
+    RCProgress(@"unstable pointer addr=0x%llx a=0x%llx b=0x%llx c=0x%llx",
+               address, a, b, c);
+    return RCDuoWorkerCanonicalizePointer(b);
 }
 
 static BOOL RCPlausibleHeapPointer(uint64_t p)
@@ -827,9 +851,23 @@ static NSString *RCDshRun(KRWInfo info)
         return out;
     }
 
-    uint64_t proc = RCDuoProcForPID(dpid, info.kernelSlide);
-    uint64_t ro = proc ? RCSbxPointer(proc + 0x18) : 0;
-    uint64_t cred = ro ? RCSbxPointer(ro + 0x30) : 0;
+    NSString *lookupError = nil;
+    uint64_t proc = RCDuoProcForPIDDetailed(dpid, info.kernelSlide,
+                                            &lookupError);
+    [out appendFormat:@"[DSH] direct proc=0x%llx err=%@\n", proc,
+        lookupError ?: @"-"];
+    RCProgress(@"dsh direct proc=0x%llx err=%@", proc, lookupError ?: @"-");
+    if (!proc) {
+        unsigned seen = 0, buckets = 0;
+        proc = RCDuoProcSweepByPID(dpid, info.kernelSlide, &seen, &buckets);
+        [out appendFormat:@"[DSH] sweep buckets=%u procs=%u proc=0x%llx\n",
+            buckets, seen, proc];
+        RCProgress(@"dsh sweep buckets=%u procs=%u proc=0x%llx", buckets,
+                   seen, proc);
+        if (!proc) [out appendString:RCRootPs()];
+    }
+    uint64_t ro = proc ? RCSbxPointerStable(proc + 0x18) : 0;
+    uint64_t cred = ro ? RCSbxPointerStable(ro + 0x30) : 0;
     [out appendFormat:
         @"[DSH] pid=%d proc=0x%llx ro=0x%llx cred=0x%llx readfail=%u err=%@\n",
         dpid, proc, ro, cred, gRCSbxReadFailures,
@@ -881,10 +919,10 @@ static NSString *RCDemoRunKernelCommands(NSString *text, KRWInfo info)
     int mte = 0;
     size_t mteSize = sizeof mte;
     sysctlbyname("hw.optional.arm.FEAT_MTE", &mte, &mteSize, NULL, 0);
-    [out appendFormat:@"# Terminus Demo v18 kernel commands\n"
+    [out appendFormat:@"# Terminus Demo v19 kernel commands\n"
         @"# base=0x%llx slide=0x%llx caps=0x%llx mte=%d\n",
         info.kernelBase, info.kernelSlide, info.capabilities, mte];
-    RCProgress(@"cmd begin build=v18 mte=%d", mte);
+    RCProgress(@"cmd begin build=v19 mte=%d", mte);
     gRCSbxReadFailures = 0;
     gRCSbxLastReadError = nil;
     NSString *admitError = nil;
@@ -895,6 +933,7 @@ static NSString *RCDemoRunKernelCommands(NSString *text, KRWInfo info)
         admitted, sessionOpen,
         sessionOpen ? @"-" : (sessionError ?: admitError ?: @"?")];
     RCProgress(@"cmd bulk open=%d", sessionOpen);
+    RCDuoSetDiagHook(RCDiagToProgress);
     for (NSString *raw in [text componentsSeparatedByString:@"\n"]) {
         NSString *line = [raw stringByTrimmingCharactersInSet:
             NSCharacterSet.whitespaceAndNewlineCharacterSet];
@@ -952,9 +991,11 @@ static NSString *RCDemoRunKernelCommands(NSString *text, KRWInfo info)
                    ([op isEqualToString:@"proc"] && tok.count >= 2)) {
             pid_t want = [op isEqualToString:@"self"] ? getpid() :
                 (pid_t)strtoul(tok[1].UTF8String, NULL, 0);
-            uint64_t proc = RCDuoProcForPID(want, info.kernelSlide);
-            [out appendFormat:@"proc pid=%d proc=0x%016llx\n",
-                want, proc];
+            NSString *lookupError = nil;
+            uint64_t proc = RCDuoProcForPIDDetailed(want, info.kernelSlide,
+                                                    &lookupError);
+            [out appendFormat:@"proc pid=%d proc=0x%016llx taskoff=0x%x err=%@\n",
+                want, proc, RCDuoResolvedProcTaskOffset(), lookupError ?: @"-"];
             if (!proc) continue;
             uint8_t nb[17] = {0};
             if (krw_kreadbuf(proc + 0x56d, nb, 16) == KRWStatusOK)
@@ -986,6 +1027,26 @@ static NSString *RCDemoRunKernelCommands(NSString *text, KRWInfo info)
                 continue;
             }
             [out appendString:RCDemoHexDump(cBuf, sizeof(cBuf), cred)];
+        } else if ([op isEqualToString:@"pdiag"] && tok.count >= 2) {
+            pid_t want = (pid_t)strtoul(tok[1].UTF8String, NULL, 0);
+            NSString *lookupError = nil;
+            uint64_t proc = RCDuoProcForPIDDetailed(want, info.kernelSlide,
+                                                    &lookupError);
+            [out appendFormat:@"pdiag pid=%d proc=0x%016llx taskoff=0x%x err=%@\n",
+                want, proc, RCDuoResolvedProcTaskOffset(), lookupError ?: @"-"];
+            if (proc) {
+                uint8_t hdr[0x100];
+                if (krw_kreadbuf(proc, hdr, sizeof hdr) == KRWStatusOK)
+                    [out appendString:RCDemoHexDump(hdr, sizeof hdr, proc)];
+            }
+        } else if ([op isEqualToString:@"sweep"]) {
+            pid_t want = tok.count >= 2 ?
+                (pid_t)strtoul(tok[1].UTF8String, NULL, 0) : 0;
+            unsigned seen = 0, buckets = 0;
+            uint64_t proc = RCDuoProcSweepByPID(want, info.kernelSlide,
+                                                &seen, &buckets);
+            [out appendFormat:@"sweep wanted=%d buckets=%u procs=%u proc=0x%016llx\n",
+                want, buckets, seen, proc];
         } else if ([op isEqualToString:@"sbxloc"]) {
             [out appendString:RCSbxRun(info, YES)];
         } else if ([op isEqualToString:@"sbx"]) {

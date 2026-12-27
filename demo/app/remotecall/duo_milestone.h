@@ -8,6 +8,25 @@ NS_ASSUME_NONNULL_BEGIN
 /// Resolves a live struct proc address by PID for the given KASLR slide.
 FOUNDATION_EXPORT uint64_t RCDuoProcForPID(pid_t pid, uint64_t slide);
 
+/// Same lookup, reporting the failure reason through `errorOut`.
+FOUNDATION_EXPORT uint64_t RCDuoProcForPIDDetailed(
+    pid_t pid, uint64_t slide, NSString * _Nullable * _Nullable errorOut);
+
+/// Diagnostics sink for process resolution (nil disables). Each call passes
+/// one short, newline-free line.
+FOUNDATION_EXPORT void RCDuoSetDiagHook(
+    void (* _Nullable hook)(const char *message));
+
+/// Sweeps the kernel PID hash table and reports every live pid; returns the
+/// struct proc for `pid` or 0. Read-only. `bucketsOut` receives the table
+/// size, `procsOut` the number of processes seen.
+FOUNDATION_EXPORT uint64_t RCDuoProcSweepByPID(
+    pid_t pid, uint64_t slide, unsigned * _Nullable procsOut,
+    unsigned * _Nullable bucketsOut);
+
+/// Live offset of struct task relative to struct proc, or 0 if unresolved.
+FOUNDATION_EXPORT uint32_t RCDuoResolvedProcTaskOffset(void);
+
 /// Read-only bounded scan of the kernel process list for comm names that
 /// contain `needle` (ASCII, case-insensitive). Returns the total number of
 /// matches; up to maxOut are written to `out`.

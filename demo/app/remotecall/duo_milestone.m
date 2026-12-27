@@ -509,6 +509,88 @@ static BOOL RCRead32(uint64_t address, uint32_t *value,
     return RCRead(address, value, sizeof(*value), error, label);
 }
 
+/* v19: the bulk-read carrier occasionally hands back the previous window's
+ * address (or zero) on the first copyout after a retarget.  Every value the
+ * process resolver depends on is therefore read twice and cross-checked;
+ * a disagreement triggers extra reads and a majority pick. */
+static void (*gRCDuoDiagHook)(const char *message);
+
+void RCDuoSetDiagHook(void (*hook)(const char *)) {
+    gRCDuoDiagHook = hook;
+}
+
+static void RCDiagLine(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
+static void RCDiagLine(NSString *format, ...) {
+    if (!gRCDuoDiagHook) return;
+    va_list args;
+    va_start(args, format);
+    NSString *line = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    const char *utf8 = line.UTF8String;
+    if (utf8) gRCDuoDiagHook(utf8);
+}
+
+static uint64_t RCDiagQword(const uint8_t *bytes, size_t size) {
+    uint64_t value = 0;
+    memcpy(&value, bytes, size < sizeof(value) ? size : sizeof(value));
+    return value;
+}
+
+static BOOL RCDiagRead(uint64_t address, void *value, size_t size,
+                       const char *tag) {
+    uint8_t samples[4][16] = {{0}};
+    if (size > sizeof(samples[0])) size = sizeof(samples[0]);
+    NSError *error = nil;
+    if (!RCRead(address, samples[0], size, &error, @"diag read")) {
+        RCDiagLine(@"readfail %s addr=0x%016llx size=0x%zx err=%@", tag,
+                   (unsigned long long)address, size,
+                   error.localizedDescription ?: @"?");
+        return NO;
+    }
+    unsigned reads = 1;
+    unsigned winner = 0;
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        NSError *moreError = nil;
+        if (!RCRead(address, samples[reads], size, &moreError, @"diag read")) {
+            RCDiagLine(@"readfail %s retry addr=0x%016llx err=%@", tag,
+                       (unsigned long long)address,
+                       moreError.localizedDescription ?: @"?");
+            break;
+        }
+        ++reads;
+        unsigned best = 0;
+        for (unsigned i = 0; i < reads; ++i) {
+            unsigned same = 0;
+            for (unsigned j = 0; j < reads; ++j) {
+                if (memcmp(samples[i], samples[j], size) == 0) ++same;
+            }
+            if (same > best) { best = same; winner = i; }
+        }
+        if (best == reads) break;
+        if (reads == 2) continue;
+        if (best >= 2) break;
+    }
+    if (reads > 1 && memcmp(samples[0], samples[1], size) != 0) {
+        RCDiagLine(@"unstable %s addr=0x%016llx size=0x%zx n=%u a=0x%016llx b=0x%016llx c=0x%016llx d=0x%016llx pick=%u",
+                   tag, (unsigned long long)address, size, reads,
+                   (unsigned long long)RCDiagQword(samples[0], size),
+                   (unsigned long long)RCDiagQword(samples[1], size),
+                   reads > 2 ? (unsigned long long)RCDiagQword(samples[2], size) : 0ULL,
+                   reads > 3 ? (unsigned long long)RCDiagQword(samples[3], size) : 0ULL,
+                   winner);
+    }
+    memcpy(value, samples[winner], size);
+    return YES;
+}
+
+static BOOL RCDiagRead64(uint64_t address, uint64_t *value, const char *tag) {
+    return RCDiagRead(address, value, sizeof(*value), tag);
+}
+
+static BOOL RCDiagRead32(uint64_t address, uint32_t *value, const char *tag) {
+    return RCDiagRead(address, value, sizeof(*value), tag);
+}
+
 static BOOL RCReadSessionBegin(NSError **error, NSString *label) {
     if (gRCDuoWorkerIO && gRCDuoWorkerIO->fd >= 0) {
         NSError *workerError = nil;
@@ -705,31 +787,25 @@ static void RCDeriveProcTaskOffset(uint64_t proc) {
     }
     const KRWDuoRemoteCallOffsets *o = &kKRWDuoRemoteCallOffsetsCurrent;
     uint64_t ro = 0, task = 0;
-    NSError *roError = nil;
-    if (!RCRead64(proc + o->proc_ro, &ro, &roError, @"proc.p_proc_ro") ||
+    if (!RCDiagRead64(proc + o->proc_ro, &ro, "task_ro") ||
         !RCIsKernelPointer(ro)) {
-        RCLog(gRCProcFindLogger,
-              @"RC DUO PROC-FIND proc_task_derive ro_failed proc=0x%016llx ro=0x%016llx err=%@",
-              (unsigned long long)proc, (unsigned long long)ro,
-              roError.localizedDescription ?: @"?");
+        RCDiagLine(@"task_derive ro_failed proc=0x%016llx ro=0x%016llx",
+                   (unsigned long long)proc, (unsigned long long)ro);
         return;
     }
-    NSError *taskError = nil;
-    if (!RCRead64(ro + 0x8, &task, &taskError, @"proc_ro.pr_task") ||
-        !RCIsKernelPointer(task) || task <= proc || task - proc > 0x10000) {
-        RCLog(gRCProcFindLogger,
-              @"RC DUO PROC-FIND proc_task_derive task_failed proc=0x%016llx ro=0x%016llx task=0x%016llx err=%@",
-              (unsigned long long)proc, (unsigned long long)ro,
-              (unsigned long long)task,
-              taskError.localizedDescription ?: @"?");
+    if (!RCDiagRead64(ro + 0x8, &task, "task_ptr") ||
+        !RCIsKernelPointer(task) || task <= proc ||
+        task - proc > 0x10000 || task - proc < 0x400) {
+        RCDiagLine(@"task_derive task_failed proc=0x%016llx ro=0x%016llx task=0x%016llx",
+                   (unsigned long long)proc, (unsigned long long)ro,
+                   (unsigned long long)task);
         return;
     }
     TerminusResolvedProcTaskOffset = (uint32_t)(task - proc);
     (void)KRWDuoRemoteCallOffsetsForCurrentTarget();
-    RCLog(gRCProcFindLogger,
-          @"RC DUO PROC-FIND proc_task_offset=0x%x proc=0x%016llx ro=0x%016llx task=0x%016llx",
-          TerminusResolvedProcTaskOffset, (unsigned long long)proc,
-          (unsigned long long)ro, (unsigned long long)task);
+    RCDiagLine(@"task_offset=0x%x proc=0x%016llx ro=0x%016llx task=0x%016llx",
+               TerminusResolvedProcTaskOffset, (unsigned long long)proc,
+               (unsigned long long)ro, (unsigned long long)task);
 }
 
 /*
@@ -802,187 +878,253 @@ static void RCDiscoverThreadROTaskOffset(uint64_t tro, uint64_t task) {
 static BOOL RCResolveProcByPID(pid_t wanted, uint64_t slide,
                                uint64_t *procOut, NSError **error) {
     const KRWDuoRemoteCallOffsets *o = &kKRWDuoRemoteCallOffsetsCurrent;
-    /* 24A446 pid hash path: the exact kernelcache hashes p_pid at
-     * proc+0x60 with the same 0x7feb352d/0x846ca68b mixer, reads the
-     * smr_hash descriptor at 0xb3a4208, and links buckets through
-     * proc+0xa0 (so the smrq_slink is p_hash at +0xa0).  The allproc
-     * guesstimate stays as a fallback only. */
-    static uint64_t cachedSlide;
-    static uint64_t cachedDescriptor;
+    /* 24A446 pid hash path: the kernel hashes p_pid at proc+0x60 with the
+     * 0x7feb352d/0x846ca68b mixer, reads the smr_hash descriptor at
+     * 0xb3a4208, and links buckets through p_hash at proc+0xa0.
+     * v19: no cached descriptor, every value stable-read, full trace. */
     uint64_t descriptor = 0;
-    if (cachedSlide == slide && cachedDescriptor != 0) {
-        descriptor = cachedDescriptor;
-    } else {
-        if (!RCRead64(o->pid_hash_descriptor + slide, &descriptor, error,
-                      @"PID hash descriptor")) return NO;
-        cachedDescriptor = descriptor;
-        cachedSlide = slide;
-    }
-
-    unsigned shift = (unsigned)((descriptor >> 48) & 0x3f);
-    if (shift < 32 || shift > 63) {
-        if (error) *error = RCError(21, @"invalid PID hash shift");
+    if (!RCDiagRead64(o->pid_hash_descriptor + slide, &descriptor,
+                      "pid_hash_desc")) {
+        if (error) *error = RCError(20, @"PID hash descriptor read failed");
         return NO;
     }
-    uint64_t mask = UINT64_MAX >> shift;
-    if (mask < 7 || mask > UINT32_MAX || (mask & (mask + 1)) != 0) {
-        if (error) *error = RCError(22, @"invalid PID hash mask");
-        return NO;
-    }
+    uint64_t meta = 0;
+    RCDiagRead64(o->pid_hash_descriptor + slide + 8, &meta, "pid_hash_meta");
+    unsigned shift = (unsigned)((descriptor >> 48) & 0xff);
+    uint64_t mask = shift < 64 ? (UINT64_MAX >> shift) : 0;
     uint64_t table = descriptor | UINT64_C(0x00ff000000000000);
-    uint64_t index = RCPIDHash((uint32_t)wanted) & (uint32_t)mask;
-    RCLog(gRCProcFindLogger,
-          @"RC DUO PROC-FIND pid_hash0 wanted=%d desc=0x%016llx shift=%u mask=0x%llx table=0x%016llx index=0x%llx",
-          wanted, (unsigned long long)descriptor, shift,
-          (unsigned long long)mask, (unsigned long long)table,
-          (unsigned long long)index);
-    /* index+5>mask used to reject buckets near the end of the table even
-     * though index<=mask is the only real bound.  On a fresh boot the hash
-     * can land in the last 5 buckets; reject only out-of-range indices. */
-    if (!RCIsKernelPointer(table) || index > mask) {
-        if (error) *error = RCError(23, @"unsafe PID hash bucket");
+    uint32_t hash = RCPIDHash((uint32_t)wanted);
+    uint64_t index = hash & (uint32_t)mask;
+    RCDiagLine(@"lookup pid=%d desc=0x%016llx meta=0x%016llx order=%u mask=0x%llx table=0x%016llx hash=0x%08x index=0x%llx",
+               wanted, (unsigned long long)descriptor,
+               (unsigned long long)meta, shift, (unsigned long long)mask,
+               (unsigned long long)table, hash, (unsigned long long)index);
+    if (shift < 32 || shift > 63 || mask < 7 || (mask & (mask + 1)) != 0 ||
+        !RCIsKernelPointer(table) || index > mask) {
+        RCDiagLine(@"lookup bad_descriptor desc=0x%016llx table=0x%016llx order=%u",
+                   (unsigned long long)descriptor, (unsigned long long)table,
+                   shift);
+        if (error) *error = RCError(21, @"invalid PID hash descriptor");
         return NO;
     }
 
     uint64_t bucketAddr = table + index * sizeof(uint64_t);
-    RCLog(gRCProcFindLogger,
-          @"RC DUO PROC-FIND pid_hash wanted=%d desc=0x%016llx shift=%u mask=0x%llx table=0x%016llx index=0x%llx bucket=0x%016llx",
-          wanted, (unsigned long long)descriptor, shift,
-          (unsigned long long)mask, (unsigned long long)table,
-          (unsigned long long)index, (unsigned long long)bucketAddr);
     uint64_t rawLink = 0;
-    if (!RCRead64(bucketAddr, &rawLink, error,
-                  @"PID hash bucket")) return NO;
-    for (unsigned chain = 0; chain < 24 && rawLink; ++chain) {
-        uint64_t link = RCPointerForAccess(rawLink);
-        RCLog(gRCProcFindLogger,
-              @"RC DUO PROC-FIND pid_hash_chain wanted=%d chain=%u raw=0x%016llx link=0x%016llx",
-              wanted, chain, (unsigned long long)rawLink,
-              (unsigned long long)link);
-        if (!RCIsKernelPointer(link) || link < o->proc_pid_hash_link) break;
-        uint64_t proc = link - o->proc_pid_hash_link;
-        uint32_t pid = UINT32_MAX;
-        if (!RCRead32(proc + o->proc_pid, &pid, error, @"proc.p_pid")) {
-            return NO;
-        }
-        if (pid == (uint32_t)wanted) {
-            RCDeriveProcTaskOffset(proc);
-            RCLog(gRCProcFindLogger,
-                  @"RC DUO PROC-FIND pid_hash_hit wanted=%d proc=0x%016llx link=0x%016llx chain=%u",
-                  wanted, (unsigned long long)proc, (unsigned long long)link,
-                  chain);
-            *procOut = proc;
-            return YES;
-        }
-        if (!RCRead64(link, &rawLink, error, @"PID hash next")) return NO;
-    }
-    /* The runtime-verified allproc walk. */
-allproc:
-    {
-        NSError *fallbackError = nil;
-        uint64_t raw = 0;
-        RCLog(gRCProcFindLogger,
-              @"RC DUO PROC-FIND wanted=%d slide=0x%016llx allproc=0x%016llx",
-              wanted, (unsigned long long)slide,
-              (unsigned long long)(o->allproc + slide));
-        if (RCRead64(o->allproc + slide, &raw, &fallbackError,
-                     @"allproc head")) {
-            uint64_t proc = RCPointerForAccess(raw);
-            RCLog(gRCProcFindLogger,
-                  @"RC DUO PROC-FIND allproc_head=0x%016llx proc=0x%016llx",
-                  (unsigned long long)raw, (unsigned long long)proc);
-            if (RCIsKernelPointer(proc)) {
-                uint64_t nextProbe = 0, prevProbe = 0;
-                uint32_t pidProbe = UINT32_MAX;
-                NSError *probeError = nil;
-                BOOL nextOK = RCRead64(proc + o->proc_list_next,
-                                       &nextProbe, &probeError,
-                                       @"allproc first le_next");
-                BOOL prevOK = RCRead64(proc + o->proc_list_next + 8,
-                                       &prevProbe, &probeError,
-                                       @"allproc first le_prev");
-                BOOL pidOK = RCRead32(proc + o->proc_pid, &pidProbe,
-                                      &probeError, @"allproc first pid");
-                RCLog(gRCProcFindLogger,
-                      @"RC DUO PROC-FIND head_fields next_ok=%d next=0x%016llx prev_ok=%d prev=0x%016llx pid_ok=%d pid=%u proc_pid_off=0x%x",
-                      nextOK, (unsigned long long)nextProbe, prevOK,
-                      (unsigned long long)prevProbe, pidOK, pidProbe,
-                      o->proc_pid);
-                RCDeriveProcTaskOffset(proc);
+    if (RCDiagRead64(bucketAddr, &rawLink, "bucket")) {
+        RCDiagLine(@"bucket addr=0x%016llx raw=0x%016llx",
+                   (unsigned long long)bucketAddr, (unsigned long long)rawLink);
+        for (unsigned chain = 0; chain < 24 && rawLink; ++chain) {
+            uint64_t link = RCPointerForAccess(rawLink);
+            RCDiagLine(@"chain=%u raw=0x%016llx link=0x%016llx", chain,
+                       (unsigned long long)rawLink, (unsigned long long)link);
+            if (!RCIsKernelPointer(link) || link < o->proc_pid_hash_link) {
+                RCDiagLine(@"chain=%u bad_link", chain);
+                break;
             }
-            for (unsigned index = 0; index < 4096 &&
-                 RCIsKernelPointer(proc); ++index) {
-                uint32_t pid = UINT32_MAX;
-                NSError *pidError = nil;
-                if (!RCRead32(proc + o->proc_pid, &pid, &pidError,
-                              @"allproc proc pid")) {
-                    RCLog(gRCProcFindLogger,
-                          @"RC DUO PROC-FIND pid_read_failed index=%u proc=0x%016llx err=%@",
-                          index, (unsigned long long)proc,
-                          pidError.localizedDescription ?: @"?");
+            uint64_t proc = link - o->proc_pid_hash_link;
+            uint32_t pid = 0;
+            if (!RCDiagRead32(proc + o->proc_pid, &pid, "chain_pid")) break;
+            uint64_t q0 = 0, q8 = 0, q10 = 0, q18 = 0;
+            if (chain < 4) {
+                RCDiagRead64(proc + 0x00, &q0, "node_q0");
+                RCDiagRead64(proc + 0x08, &q8, "node_q8");
+                RCDiagRead64(proc + 0x10, &q10, "node_q10");
+                RCDiagRead64(proc + 0x18, &q18, "node_q18");
+            }
+            RCDiagLine(@"chain=%u proc=0x%016llx pid=%u pid_hash_index=0x%llx",
+                       chain, (unsigned long long)proc, pid,
+                       (unsigned long long)(RCPIDHash(pid) & (uint32_t)mask));
+            if (chain < 4) {
+                RCDiagLine(@"node chain=%u q0=0x%016llx q8=0x%016llx q10=0x%016llx q18=0x%016llx",
+                           chain, (unsigned long long)q0,
+                           (unsigned long long)q8, (unsigned long long)q10,
+                           (unsigned long long)q18);
+            }
+            if (pid == (uint32_t)wanted) {
+                RCDiagLine(@"hit proc=0x%016llx pid=%u chain=%u",
+                           (unsigned long long)proc, pid, chain);
+                RCDeriveProcTaskOffset(proc);
+                *procOut = proc;
+                if (error) *error = nil;
+                return YES;
+            }
+            uint64_t nextRaw = 0;
+            if (!RCDiagRead64(link, &nextRaw, "chain_next")) break;
+            RCDiagLine(@"chain=%u next=0x%016llx", chain,
+                       (unsigned long long)nextRaw);
+            if (nextRaw == rawLink) {
+                RCDiagLine(@"chain=%u self_loop", chain);
+                break;
+            }
+            rawLink = nextRaw;
+        }
+    } else {
+        RCDiagLine(@"bucket read failed addr=0x%016llx",
+                   (unsigned long long)bucketAddr);
+    }
+
+    /* Fallback: the allproc list symbol. */
+    {
+        uint64_t headAddr = o->allproc + slide;
+        uint64_t raw = 0;
+        RCDiagLine(@"allproc head_addr=0x%016llx", (unsigned long long)headAddr);
+        if (RCDiagRead64(headAddr, &raw, "allproc_head")) {
+            uint64_t proc = RCPointerForAccess(raw);
+            RCDiagLine(@"allproc raw=0x%016llx proc=0x%016llx",
+                       (unsigned long long)raw, (unsigned long long)proc);
+            for (unsigned step = 0; step < 4096 && RCIsKernelPointer(proc);
+                 ++step) {
+                uint32_t pid = 0;
+                if (!RCDiagRead32(proc + o->proc_pid, &pid, "allproc_pid"))
                     break;
-                }
-                if (index < 16) {
-                    RCLog(gRCProcFindLogger,
-                          @"RC DUO PROC-FIND index=%u proc=0x%016llx pid=%u",
-                          index, (unsigned long long)proc, pid);
+                if (step < 64) {
+                    RCDiagLine(@"allproc step=%u proc=0x%016llx pid=%u",
+                               step, (unsigned long long)proc, pid);
                 }
                 if (pid == (uint32_t)wanted) {
+                    RCDeriveProcTaskOffset(proc);
+                    RCDiagLine(@"allproc hit step=%u proc=0x%016llx pid=%u",
+                               step, (unsigned long long)proc, pid);
                     *procOut = proc;
                     if (error) *error = nil;
                     return YES;
                 }
-                NSError *nextError = nil;
-                if (!RCRead64(proc + o->proc_list_next, &raw, &nextError,
-                              @"allproc next")) {
-                    RCLog(gRCProcFindLogger,
-                          @"RC DUO PROC-FIND next_read_failed index=%u proc=0x%016llx err=%@",
-                          index, (unsigned long long)proc,
-                          nextError.localizedDescription ?: @"?");
-                    break;
-                }
-                uint64_t next = RCPointerForAccess(raw);
-                RCLog(gRCProcFindLogger,
-                      @"RC DUO PROC-FIND index=%u next_raw=0x%016llx next=0x%016llx",
-                      index, (unsigned long long)raw,
-                      (unsigned long long)next);
-                if (!raw) {
-                    RCLog(gRCProcFindLogger,
-                          @"RC DUO PROC-FIND next_zero index=%u", index);
-                    break;
-                }
-                if (next == proc) {
-                    RCLog(gRCProcFindLogger,
-                          @"RC DUO PROC-FIND next_self index=%u", index);
-                    break;
-                }
-                if (!RCIsKernelPointer(next)) {
-                    RCLog(gRCProcFindLogger,
-                          @"RC DUO PROC-FIND next_not_kernel index=%u", index);
+                uint64_t nextRaw = 0;
+                if (!RCDiagRead64(proc + o->proc_list_next, &nextRaw,
+                                  "allproc_next")) break;
+                uint64_t next = RCPointerForAccess(nextRaw);
+                if (!nextRaw || next == proc || !RCIsKernelPointer(next)) {
+                    RCDiagLine(@"allproc end step=%u next=0x%016llx",
+                               step, (unsigned long long)nextRaw);
                     break;
                 }
                 proc = next;
             }
-        } else {
-            RCLog(gRCProcFindLogger,
-                  @"RC DUO PROC-FIND head_read_failed slide=0x%016llx allproc=0x%016llx err=%@",
-                  (unsigned long long)slide,
-                  (unsigned long long)(o->allproc + slide),
-                  fallbackError.localizedDescription ?: @"?");
         }
     }
 
     if (error) *error = RCError(24, [NSString stringWithFormat:
-        @"PID %d was absent from its kernel hash bucket", wanted]);
+        @"PID %d was absent from hash bucket 0x%llx and allproc",
+        wanted, (unsigned long long)index]);
     return NO;
 }
 
 /* Public wrapper used by the Demo kernel command channel. */
-uint64_t RCDuoProcForPID(pid_t pid, uint64_t slide) {
+uint64_t RCDuoProcForPIDDetailed(pid_t pid, uint64_t slide,
+                                 NSString **errorOut) {
     uint64_t proc = 0;
     NSError *error = nil;
-    if (!RCResolveProcByPID(pid, slide, &proc, &error)) return 0;
+    if (!RCResolveProcByPID(pid, slide, &proc, &error)) {
+        if (errorOut) *errorOut = error.localizedDescription ?: @"not found";
+        return 0;
+    }
+    if (errorOut) *errorOut = nil;
     return proc;
+}
+
+uint64_t RCDuoProcForPID(pid_t pid, uint64_t slide) {
+    return RCDuoProcForPIDDetailed(pid, slide, NULL);
+}
+
+uint32_t RCDuoResolvedProcTaskOffset(void) {
+    return TerminusResolvedProcTaskOffset;
+}
+
+/* v19: linear sweep of every live pid in the kernel hash table.  Used when
+ * the direct bucket lookup misses, and to prove whether a pid exists in the
+ * kernel table at all.  Read-only; bounded by the bulk window budget. */
+uint64_t RCDuoProcSweepByPID(pid_t wanted, uint64_t slide,
+                             unsigned *procsOut, unsigned *bucketsOut) {
+    (void)KRWDuoRemoteCallOffsetsForCurrentTarget();
+    const KRWDuoRemoteCallOffsets *o = &kKRWDuoRemoteCallOffsetsCurrent;
+    if (procsOut) *procsOut = 0;
+    if (bucketsOut) *bucketsOut = 0;
+    uint64_t descriptor = 0;
+    if (!RCDiagRead64(o->pid_hash_descriptor + slide, &descriptor,
+                      "sweep_desc")) return 0;
+    unsigned shift = (unsigned)((descriptor >> 48) & 0xff);
+    if (shift < 32 || shift > 63) {
+        RCDiagLine(@"sweep bad_order=%u desc=0x%016llx", shift,
+                   (unsigned long long)descriptor);
+        return 0;
+    }
+    uint64_t mask = UINT64_MAX >> shift;
+    uint64_t table = descriptor | UINT64_C(0x00ff000000000000);
+    if (!RCIsKernelPointer(table)) {
+        RCDiagLine(@"sweep bad_table=0x%016llx", (unsigned long long)table);
+        return 0;
+    }
+    uint64_t total = mask + 1;
+    if (total > 4096) total = 4096;
+    unsigned buckets = (unsigned)total;
+    uint64_t *heads = calloc(buckets, sizeof(uint64_t));
+    if (!heads) return 0;
+    size_t tableBytes = (size_t)buckets * sizeof(uint64_t);
+    int status = krw_kreadbuf(table, heads, tableBytes);
+    if (status != KRWStatusOK) {
+        RCDiagLine(@"sweep table_read status=%d size=0x%zx err=%@",
+                   status, tableBytes, krw_last_error() ?: @"?");
+        status = krw_kreadbuf(table, heads, tableBytes);
+    }
+    if (status != KRWStatusOK) {
+        /* Slow path: stable-read each bucket head. */
+        RCDiagLine(@"sweep table_read failed, per-bucket fallback");
+        for (unsigned i = 0; i < buckets; ++i) {
+            uint64_t h = 0;
+            if (!RCDiagRead64(table + (uint64_t)i * 8, &h, "sweep_head"))
+                heads[i] = 0;
+            else
+                heads[i] = h;
+        }
+    }
+    unsigned procs = 0, nonEmpty = 0;
+    uint64_t found = 0;
+    NSMutableString *log = [NSMutableString string];
+    NSString *dumped = nil;
+    for (unsigned i = 0; i < buckets && !found; ++i) {
+        uint64_t rawLink = heads[i];
+        if (!rawLink) continue;
+        ++nonEmpty;
+        for (unsigned chain = 0; chain < 32 && rawLink; ++chain) {
+            uint64_t link = RCPointerForAccess(rawLink);
+            if (!RCIsKernelPointer(link) || link < o->proc_pid_hash_link) {
+                if (log.length < 2000)
+                    [log appendFormat:@" b%u!0x%llx", i,
+                     (unsigned long long)rawLink];
+                break;
+            }
+            uint64_t proc = link - o->proc_pid_hash_link;
+            uint32_t pid = 0;
+            if (!RCDiagRead32(proc + o->proc_pid, &pid, "sweep_pid")) break;
+            ++procs;
+            if (log.length < 2000) {
+                if (chain == 0) [log appendFormat:@" %u", pid];
+                else [log appendFormat:@" %u:%u", i, pid];
+            }
+            if (pid == (uint32_t)wanted) {
+                found = proc;
+                RCDiagLine(@"sweep HIT pid=%d proc=0x%016llx bucket=%u chain=%u",
+                           wanted, (unsigned long long)proc, i, chain);
+                break;
+            }
+            uint64_t nextRaw = 0;
+            if (!RCDiagRead64(link, &nextRaw, "sweep_next")) break;
+            rawLink = nextRaw;
+        }
+        if ((i & 63) == 63 && log.length > 0) {
+            RCDiagLine(@"sweep pids[..b%u]:%@", i, log);
+            [log setString:@""];
+        }
+    }
+    if (log.length) RCDiagLine(@"sweep pids[tail]:%@", log);
+    dumped = [NSString stringWithFormat:
+        @"sweep wanted=%d buckets=%u procs=%u nonempty=%u found=0x%016llx",
+        wanted, buckets, procs, nonEmpty, (unsigned long long)found];
+    RCDiagLine(@"%@", dumped);
+    free(heads);
+    if (procsOut) *procsOut = procs;
+    if (bucketsOut) *bucketsOut = buckets;
+    return found;
 }
 
 /* Public bounded by-name scan used by the Demo kernel command channel.
