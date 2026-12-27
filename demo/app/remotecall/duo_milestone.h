@@ -40,6 +40,15 @@ FOUNDATION_EXPORT unsigned RCDuoProcScanByName(
     const char *needle, uint64_t slide,
     RCDuoProcCandidate * _Nullable out, unsigned maxOut);
 
+/// Enumerates every process in the kernel PID hash table (pid, struct proc
+/// and comm).  Read-only; returns how many entries were written (bounded by
+/// maxOut).  `totalOut` receives the number of processes seen and
+/// `bucketsOut` the table size.  Used by the Demo channel to find the DSH
+/// app process by name instead of trusting a sandbox-side pid number.
+FOUNDATION_EXPORT unsigned RCDuoProcListAll(
+    uint64_t slide, RCDuoProcCandidate * _Nullable out, unsigned maxOut,
+    unsigned * _Nullable totalOut, unsigned * _Nullable bucketsOut);
+
 /// True only for exact, statically verified arm64e.x1 layouts.
 FOUNDATION_EXPORT BOOL krw_duo_remotecall_milestone_is_supported(void);
 

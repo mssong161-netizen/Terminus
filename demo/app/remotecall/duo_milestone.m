@@ -1127,6 +1127,99 @@ uint64_t RCDuoProcSweepByPID(pid_t wanted, uint64_t slide,
     return found;
 }
 
+/* v20: enumerate every proc in the PID hash table with pid + comm.  The
+ * sandbox-side pid (what the DSH bash tool reports) is not a kernel pid, so
+ * the DSH app process has to be found by name in the kernel's own table.
+ * Read-only.  The bucket array is read in 32 KB chunks; a failed chunk falls
+ * back to the stable single-bucket reads. */
+unsigned RCDuoProcListAll(uint64_t slide, RCDuoProcCandidate *out,
+                          unsigned maxOut, unsigned *totalOut,
+                          unsigned *bucketsOut) {
+    (void)KRWDuoRemoteCallOffsetsForCurrentTarget();
+    const KRWDuoRemoteCallOffsets *o = &kKRWDuoRemoteCallOffsetsCurrent;
+    if (totalOut) *totalOut = 0;
+    if (bucketsOut) *bucketsOut = 0;
+    uint64_t descriptor = 0;
+    if (!RCDiagRead64(o->pid_hash_descriptor + slide, &descriptor,
+                      "list_desc")) return 0;
+    unsigned shift = (unsigned)((descriptor >> 48) & 0xff);
+    if (shift < 32 || shift > 63) {
+        RCDiagLine(@"list bad_order=%u desc=0x%016llx", shift,
+                   (unsigned long long)descriptor);
+        return 0;
+    }
+    uint64_t mask = UINT64_MAX >> shift;
+    uint64_t table = descriptor | UINT64_C(0x00ff000000000000);
+    if (!RCIsKernelPointer(table)) {
+        RCDiagLine(@"list bad_table=0x%016llx", (unsigned long long)table);
+        return 0;
+    }
+    uint64_t totalBuckets = mask + 1;
+    if (totalBuckets > 65536) totalBuckets = 65536;
+    unsigned buckets = (unsigned)totalBuckets;
+    uint64_t *heads = calloc(buckets, sizeof(uint64_t));
+    if (!heads) return 0;
+    unsigned bulkOk = 0;
+    for (unsigned start = 0; start < buckets; start += 4096) {
+        unsigned count = buckets - start;
+        if (count > 4096) count = 4096;
+        if (krw_kreadbuf(table + (uint64_t)start * 8, heads + start,
+                         (size_t)count * sizeof(uint64_t)) == KRWStatusOK) {
+            bulkOk += count;
+        } else {
+            for (unsigned i = start; i < start + count; ++i) {
+                uint64_t h = 0;
+                if (!RCDiagRead64(table + (uint64_t)i * 8, &h, "list_head"))
+                    heads[i] = 0;
+                else
+                    heads[i] = h;
+            }
+        }
+    }
+    RCDiagLine(@"list desc=0x%016llx order=%u mask=0x%llx buckets=%u bulk=%u",
+               (unsigned long long)descriptor, shift,
+               (unsigned long long)mask, buckets, bulkOk);
+    unsigned total = 0, written = 0;
+    for (unsigned i = 0; i < buckets; ++i) {
+        uint64_t rawLink = heads[i];
+        for (unsigned chain = 0; chain < 64 && rawLink; ++chain) {
+            uint64_t link = RCPointerForAccess(rawLink);
+            if (!RCIsKernelPointer(link) || link < o->proc_pid_hash_link)
+                break;
+            uint64_t proc = link - o->proc_pid_hash_link;
+            if (!RCIsKernelPointer(proc)) break;
+            uint32_t pid = 0;
+            if (krw_kreadbuf(proc + o->proc_pid, &pid, sizeof pid) !=
+                KRWStatusOK) break;
+            char rawName[16] = {0};
+            if (krw_kreadbuf(proc + o->proc_name, rawName, sizeof rawName) !=
+                KRWStatusOK) rawName[0] = 0;
+            ++total;
+            if (out && written < maxOut) {
+                out[written].proc = proc;
+                out[written].pid = (int32_t)pid;
+                unsigned k = 0;
+                for (; k < sizeof rawName && k < 16; ++k) {
+                    unsigned char c = (unsigned char)rawName[k];
+                    if (!c) break;
+                    out[written].name[k] = (c >= 0x20 && c < 0x7f) ? (char)c : '?';
+                }
+                out[written].name[k < 16 ? k : 16] = 0;
+                if (k >= 16) out[written].name[16] = 0;
+                written++;
+            }
+            uint64_t nextRaw = 0;
+            if (krw_kreadbuf(link, &nextRaw, sizeof nextRaw) != KRWStatusOK)
+                break;
+            rawLink = nextRaw;
+        }
+    }
+    free(heads);
+    if (totalOut) *totalOut = total;
+    if (bucketsOut) *bucketsOut = buckets;
+    return written;
+}
+
 /* Public bounded by-name scan used by the Demo kernel command channel.
  * allproc is the primary walk; the PID hash table is swept only when the
  * allproc head is unreadable. Read-only: never writes kernel memory. */
